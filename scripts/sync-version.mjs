@@ -12,6 +12,7 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const CANDIDATES = ['Cargo.toml', 'native/Cargo.toml', 'rust/Cargo.toml'];
 
@@ -32,7 +33,7 @@ function parseArgs(argv) {
 
 // 定位仓库根目录与 Cargo.toml：脚本位于 <root>/scripts/ 下
 function resolveRoot() {
-  const scriptDir = dirname(new URL(import.meta.url).pathname);
+  const scriptDir = dirname(fileURLToPath(import.meta.url));
   return resolve(scriptDir, '..');
 }
 

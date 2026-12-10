@@ -1,5 +1,6 @@
-;(function(){ if (/streamlit/i.test(document.title)) return;
+;(function(){
 const TID = globalThis.__agent_browser_cli_TID || '__agent_browser_cli_bridge_26c9f1';
+// TID 仅作为扩展版本标记保留；页面侧不再按它转发任何命令。
 if (window.__agentBrowserCliCleanup) window.__agentBrowserCliCleanup();
 if (window.__agentBrowserCliObserverCleanup) window.__agentBrowserCliObserverCleanup();
 document.querySelectorAll('#agent-browser-cli-ind,#agent-browser-cli-style').forEach(e => e.remove());
@@ -117,45 +118,6 @@ document.querySelectorAll('#agent-browser-cli-ind,#agent-browser-cli-style').for
   };
 })();
 
-const agentBrowserCliObserver = new MutationObserver(muts => {
-  for (const m of muts) for (const n of m.addedNodes) {
-    if (n.id === TID || (n.querySelector && n.querySelector('#' + TID))) {
-      const el = n.id === TID ? n : n.querySelector('#' + TID);
-      handle(el);
-    }
-  }
-});
-agentBrowserCliObserver.observe(document.documentElement, { childList: true, subtree: true });
-window.__agentBrowserCliObserverCleanup = () => agentBrowserCliObserver.disconnect();
-
-/**
- * Consume page-side bridge requests and forward them to the extension background worker.
- */
-async function handle(el) {
-  try {
-    const req = el.textContent.trim() ? JSON.parse(el.textContent) : { cmd: 'cookies' };
-    const cmd = req.cmd || 'cookies';
-    let resp;
-    if (cmd === 'cookies') {
-      resp = await chrome.runtime.sendMessage({ cmd: 'cookies', url: req.url || location.href });
-    } else if (cmd === 'cdp') {
-      resp = await chrome.runtime.sendMessage({ cmd: 'cdp', method: req.method, params: req.params || {}, tabId: req.tabId, allowFocus: req.allowFocus });
-    } else if (cmd === 'batch') {
-      resp = await chrome.runtime.sendMessage({ cmd: 'batch', commands: req.commands, tabId: req.tabId });
-    } else if (cmd === 'tabs') {
-      resp = await chrome.runtime.sendMessage({ cmd: 'tabs', method: req.method, tabId: req.tabId, allowFocus: req.allowFocus });
-    } else if (cmd === 'openTab') {
-      resp = await chrome.runtime.sendMessage({ cmd: 'openTab', url: req.url, active: req.active, allowFocus: req.allowFocus, groupTitle: req.groupTitle });
-    } else if (cmd === 'closeTab') {
-      resp = await chrome.runtime.sendMessage({ cmd: 'closeTab', tabId: req.tabId });
-    } else if (cmd === 'networkStart' || cmd === 'networkList' || cmd === 'networkDetail' || cmd === 'networkClear' || cmd === 'networkStop' || cmd === 'consoleStart' || cmd === 'consoleList' || cmd === 'consoleClear' || cmd === 'consoleStop' || cmd === 'debugClearAll') {
-      resp = await chrome.runtime.sendMessage(Object.assign({}, req, { cmd }));
-    } else {
-      resp = { ok: false, error: 'unknown cmd: ' + cmd };
-    }
-    el.textContent = JSON.stringify(resp);
-  } catch (e) {
-    el.textContent = JSON.stringify({ ok: false, error: e.message });
-  }
-}
+// 页面侧 DOM 桥（按 TID 元素转发 chrome.* 调用）已移除：
+// 它让任意网页都能调用 cookies/cdp 等高权限接口，且本 CLI 只用 WebSocket 通道。
 })();

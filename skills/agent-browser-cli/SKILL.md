@@ -91,6 +91,8 @@ agent-browser-cli doctor
 agent-browser-cli logs --tail 100
 ```
 
+`scan` 默认会按页面结构裁剪超长列表：保留前几条，插入一行 `[FAKE ELEMENT] N more items hidden, selector: ...`。看到这行说明后面还有内容被省掉了，需要时用 `--text-only` 或 `exec` 读完整列表，不要把它当成页面真的少了元素。
+
 第二阶段后的推荐流程：
 
 ```text
@@ -125,7 +127,7 @@ agent-browser-cli mouse-click '@e3'
 agent-browser-cli click '@e1' --wait-js 'return document.body.innerText.includes("完成")' --wait-timeout 10 --monitor
 ```
 
-`--wait-js` 负责等慢加载；`--monitor` 只负责操作前后页面 diff，默认关闭。
+`--wait-js` 负责等慢加载；`--monitor` 只负责操作前后页面 diff，默认关闭。`--monitor` 返回的 `change.changed` 是变化元素个数，`change.top_change` 是最有代表性的变化片段（最多 2000 字符），页面没变时是 `{ "changed": 0 }`。
 
 Chrome 右上角“正在控制你的浏览器”是 `chrome.debugger.attach` 的正常提示，不是 daemon 常驻状态。普通 CDP 命令空闲后会延迟约 30 秒自动 detach；30 秒内同一 tab 继续执行 CDP 会复用连接并重新计时。network/console 持续监听期间不会自动 detach，停止监听或清理时才释放。
 
@@ -145,6 +147,7 @@ Chrome 右上角“正在控制你的浏览器”是 `chrome.debugger.attach` �
 127.0.0.1:18765
 ```
 
+
 配置文件：
 
 ```text
@@ -156,6 +159,8 @@ Chrome 右上角“正在控制你的浏览器”是 `chrome.debugger.attach` �
 ```bash
 agent-browser-cli set-extension-port <port>
 ```
+
+daemon 只会在 WebSocket 真正绑定成功时报告 `ports.extension.bound=true`。端口被其他程序占用时，`status` 的 `summary` 是 `extension_port_unavailable` 并带上真实报错，`doctor` 的 `extension_port` 检查会给出 `port_held_by_other=true`；这种情况换端口比反复 restart 有效。
 
 
 
@@ -230,6 +235,8 @@ agent-browser-cli exec --tab <tabId> 'document.querySelector("button").click()' 
 ```
 
 `exec` 中使用 `await` 必须显式 `return`，否则结果可能是 `null`。
+
+`exec` / `scan` 的 `--timeout` 就是页面脚本的执行预算（默认 60 秒），超时由 daemon 判定；CLI 会多等 5 秒，好让 daemon 自己的错误信息先返回。`--wait-timeout` 只是脚本内部的等待，不能超过 `--timeout`。
 
 ## JSON/CDP 逃生口
 

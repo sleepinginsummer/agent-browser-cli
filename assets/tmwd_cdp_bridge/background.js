@@ -20,16 +20,26 @@ let lastCommandAt = 0;
 const DEFAULT_WS_PORT = 18765;
 const CLI_API_PORT = 18767;
 let wsPort = DEFAULT_WS_PORT;
-const browserId = `browser-${crypto.randomUUID()}`;
+// browserId 必须跟 profileId 一样持久化：MV3 service worker 每次重启都会重新执行
+// 这段代码，随机生成会让 daemon 把同一个浏览器当成新浏览器，会话和 --browser 过滤都会漂移。
+let browserId = null;
 const extensionVersion = chrome.runtime.getManifest().version;
 let profileId = null;
 let profileLabel = null;
 
 async function loadClientIdentity() {
-  const data = await chrome.storage.local.get({ profileId: null, profileLabel: null });
+  const data = await chrome.storage.local.get({
+    browserId: null,
+    profileId: null,
+    profileLabel: null
+  });
+  browserId = data.browserId || `browser-${crypto.randomUUID()}`;
   profileId = data.profileId || `profile-${crypto.randomUUID()}`;
   profileLabel = data.profileLabel || null;
-  if (!data.profileId) await chrome.storage.local.set({ profileId });
+  const updates = {};
+  if (!data.browserId) updates.browserId = browserId;
+  if (!data.profileId) updates.profileId = profileId;
+  if (Object.keys(updates).length) await chrome.storage.local.set(updates);
   return { browserId, profileId, profileLabel };
 }
 
@@ -43,6 +53,11 @@ function withClientIdentity(payload) {
 
 async function handleExtMessage(msg, sender) {
   if (msg.cmd === 'status') return await handleStatus();
+  if (sender && sender.tab) {
+    // content script 只允许查询状态。页面侧的 DOM 桥已经移除，这里再兜一层：
+    // 万一有页面借其他途径驱动 content script，也拿不到 cookies/CDP 这些高权限接口。
+    return { ok: false, error: 'content scripts may only query status' };
+  }
   if (msg.cmd === 'setPort') return await handleSetPort(msg);
   if (msg.cmd === 'setProfileLabel') return await handleSetProfileLabel(msg);
   lastCommandAt = Date.now();
@@ -183,9 +198,16 @@ async function handleCookies(msg, sender) {
     const origin = originMatch[0];
     const all = await chrome.cookies.getAll({ url });
     const part = await chrome.cookies.getAll({ url, partitionKey: { topLevelSite: origin } }).catch(() => []);
+    // 分区 cookie（CHIPS）可能和普通 cookie 同名同域，去重键必须带上 path 和分区。
+    const cookieKey = c => [c.name, c.domain || '', c.path || '', c.partitionKey?.topLevelSite || ''].join('\u0000');
     const merged = [...all];
+    const seen = new Set(merged.map(cookieKey));
     for (const c of part) {
-      if (!merged.some(x => x.name === c.name && x.domain === c.domain)) merged.push(c);
+      const key = cookieKey(c);
+      if (!seen.has(key)) {
+        merged.push(c);
+        seen.add(key);
+      }
     }
     return { ok: true, data: merged };
   } catch (e) {
@@ -702,6 +724,7 @@ async function queryScriptableTabs() {
   return (await chrome.tabs.query({})).filter(tab => isScriptable(tab.url, fileSchemeAccess));
 }
 
+
 async function injectContentScriptsIntoExistingTabs() {
   const tabs = await queryScriptableTabs();
   for (const tab of tabs) {
@@ -883,9 +906,32 @@ function getWsUrl() {
   return `ws://127.0.0.1:${wsPort}`;
 }
 
+// daemon 常态是按需启动的，探测不能一直固定 1 秒；失败后指数退避，连上再复位。
+const PROBE_DELAY_KEY = 'tmwdProbeDelaySeconds';
+const PROBE_DELAY_MIN = 1;
+const PROBE_DELAY_MAX = 30;
+let probeDelaySeconds = PROBE_DELAY_MIN;
+
+async function loadProbeDelay() {
+  try {
+    const data = await chrome.storage.session.get({ [PROBE_DELAY_KEY]: PROBE_DELAY_MIN });
+    const value = Number(data[PROBE_DELAY_KEY]);
+    probeDelaySeconds = Number.isFinite(value) ? Math.min(Math.max(value, PROBE_DELAY_MIN), PROBE_DELAY_MAX) : PROBE_DELAY_MIN;
+  } catch (_) {
+    probeDelaySeconds = PROBE_DELAY_MIN;
+  }
+}
+
+async function resetProbeDelay() {
+  probeDelaySeconds = PROBE_DELAY_MIN;
+  try { await chrome.storage.session.set({ [PROBE_DELAY_KEY]: probeDelaySeconds }); } catch (_) {}
+}
+
 function scheduleProbe() {
-  // Use chrome.alarms to survive MV3 service worker suspension
-  chrome.alarms.create('tmwd-ws-probe', { delayInMinutes: 0.017 }); // ~1s
+  // 用 alarm 才能跨过 MV3 service worker 的挂起；下一轮按退避后的间隔触发。
+  chrome.alarms.create('tmwd-ws-probe', { delayInMinutes: probeDelaySeconds / 60 });
+  probeDelaySeconds = Math.min(probeDelaySeconds * 2, PROBE_DELAY_MAX);
+  try { chrome.storage.session.set({ [PROBE_DELAY_KEY]: probeDelaySeconds }).catch(() => {}); } catch (_) {}
 }
 
 function scheduleKeepalive() {
@@ -995,8 +1041,9 @@ async function handleWsExec(data) {
         res = { ok: false, error: { name: 'Error', message: 'CDP fallback failed: ' + cdpErr.message, stack: '' } };
       }
     }
-    // Grace period for async tab creation (e.g. link click with target=_blank)
-    if (newTabIds.size === 0) await new Promise(r => setTimeout(r, 200));
+    // 只有调用方声明可能新开标签页时才等收敛窗口；老版本 daemon 没这个字段，按 200ms 兼容。
+    const graceMs = Number.isFinite(data.graceMs) ? Math.max(0, Number(data.graceMs)) : 200;
+    if (newTabIds.size === 0 && graceMs > 0) await new Promise(r => setTimeout(r, graceMs));
     chrome.tabs.onCreated.removeListener(onCreated);
     // Get full info for captured new tabs
     const newTabs = [];
@@ -1040,6 +1087,7 @@ async function connectWS() {
   ws.onopen = async () => {
     console.log('[TMWD-WS] Connected!');
     scheduleKeepalive(); // Keep SW alive while connected
+    resetProbeDelay();
     await loadClientIdentity();
     const tabs = await queryScriptableTabs();
     ws.send(JSON.stringify(withClientIdentity({
@@ -1103,8 +1151,9 @@ function reconnectWS() {
 }
 
 // Initial connect + wake-up hooks
-connectWS();
-injectContentScriptsIntoExistingTabs();
+// 顶层不再重注入 content script：SW 每次重启都会跑这段，等于给所有标签页
+// 反复执行 executeScript；已有页面的注入交给 onInstalled / onStartup。
+loadProbeDelay().finally(() => connectWS());
 chrome.runtime.onStartup.addListener(() => {
   connectWS();
   injectContentScriptsIntoExistingTabs();
@@ -1117,7 +1166,7 @@ chrome.runtime.onInstalled.addListener(() => {
 // Sync tab list on changes
 async function sendTabsUpdate() {
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
-  const tabs = (await queryScriptableTabs()).filter(t => !/streamlit/i.test(t.title));
+  const tabs = await queryScriptableTabs();
   await loadClientIdentity();
   ws.send(JSON.stringify(withClientIdentity({
     type: 'tabs_update',

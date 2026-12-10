@@ -97,6 +97,8 @@ $EXT_PARENT/tmwd_cdp_bridge
 const TID = '__agent_browser_cli_bridge_26c9f1';
 ```
 
+`TID` 只用于识别扩展版本。扩展不再按页面里的 TID 元素转发命令：网页内容不能借它读取 Cookie 或调用 CDP。
+
 Chrome 至少需要打开一个正常网页标签页，不要只停留在 `about:blank` 或 `chrome://` 页面。
 
 ## 3. 安装 skill

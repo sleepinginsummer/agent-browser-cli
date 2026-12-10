@@ -1,0 +1,42 @@
+Agent Browser CLI Bridge connects your local agent-browser-cli daemon to the Chrome you are already signed in to. Your agent gets real browser control without a separate automation profile, so existing logins and cookies keep working.
+
+Set up with one sentence
+Send this line to your AI coding agent (Codex, Claude Code, Cursor, Gemini CLI, Warp, and so on) and it handles the whole setup:
+Please read https://github.com/sleepinginsummer/agent-browser-cli/blob/main/AI_INSTALL.md, install the CLI, run agent-browser-cli install-skill to install the browser skill, and then guide me through loading the Chrome extension.
+The skill is installed to ~/.agents/skills/agent-browser-cli, and symlinks with the same name are created under ~/.claude/skills, ~/.codex/skills, ~/.cursor/skills, ~/.gemini/skills and ~/.config/agents/skills for the agents that exist on your machine.
+
+Manual install
+Prefer doing it yourself? Follow these steps.
+1. Install Node.js 18 or newer.
+2. Install the CLI:
+   npm install -g @sleepinsummer/agent-browser-cli
+3. Click "Add to Chrome" above, then keep at least one normal http/https tab open. about:blank and chrome:// pages cannot be controlled.
+4. Run your first command. It starts the local daemon and connects to this extension automatically:
+   agent-browser-cli tabs
+5. The CLI and the extension must use the same WebSocket port (default 18765). To change it:
+   agent-browser-cli set-extension-port 18766
+   then set the same port in the extension popup.
+6. If the extension never shows as connected, run:
+   agent-browser-cli doctor
+
+Supported platforms: macOS, Linux, Windows (including WSL 2 with mirrored networking).
+
+How it works
+The extension opens a WebSocket connection to a daemon running on your own machine (ws://127.0.0.1:18765). Commands come from your terminal, results go back to your terminal. No account, no cloud service, no telemetry.
+
+What it enables
+- Snapshot a page and get stable element references for clicking and typing
+- Fill forms, click, scroll, screenshot and save PDFs
+- Read and capture network requests and console logs
+- Manage tabs and tab groups
+- Reuse existing cookies and sessions on request
+- Drive the page through the Chrome DevTools Protocol
+
+Requirements
+- Chrome, plus the CLI installed on the same machine (steps above)
+- The extension stays inert until your local CLI connects to it
+
+Privacy
+All traffic stays on 127.0.0.1. The extension uploads nothing and loads no remote code. Privacy policy: https://github.com/sleepinginsummer/agent-browser-cli/blob/main/PRIVACY.md
+
+Open source (MIT): https://github.com/sleepinginsummer/agent-browser-cli

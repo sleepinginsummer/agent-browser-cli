@@ -1,0 +1,42 @@
+Agent Browser CLI Bridge 把本机的 agent-browser-cli 守护进程连接到你已经登录的 Chrome。Agent 直接操控真实浏览器，不用另开一套自动化 profile，原有登录态和 Cookie 继续可用。
+
+一句话安装
+把下面这句话发给你的 AI 编程助手（Codex、Claude Code、Cursor、Gemini CLI、Warp 等），它会自己完成整套安装：
+请阅读 https://github.com/sleepinginsummer/agent-browser-cli/blob/main/AI_INSTALL.md，安装 CLI，执行 agent-browser-cli install-skill 安装浏览器 skill，然后指导我在 Chrome 里加载扩展。
+skill 装到 ~/.agents/skills/agent-browser-cli，并为你机器上已有的 agent 在 ~/.claude/skills、~/.codex/skills、~/.cursor/skills、~/.gemini/skills、~/.config/agents/skills 下创建同名软链接。
+
+手动安装
+想自己一步步来，就按下面的步骤走。
+1. 安装 Node.js 18 或更高版本。
+2. 安装 CLI：
+   npm install -g @sleepinsummer/agent-browser-cli
+3. 点击上方"添加至 Chrome"安装本扩展，然后至少保留一个普通 http/https 标签页。about:blank 和 chrome:// 页面无法被控制。
+4. 执行第一条命令，CLI 会自动启动本机守护进程并连接扩展：
+   agent-browser-cli tabs
+5. CLI 与扩展的 WebSocket 端口必须一致（默认 18765）。需要改端口时：
+   agent-browser-cli set-extension-port 18766
+   然后在扩展 popup 里填同一个端口。
+6. 扩展一直显示未连接时，运行：
+   agent-browser-cli doctor
+
+支持 macOS、Linux、Windows（含 WSL 2 镜像网络）。
+
+工作原理
+扩展通过 WebSocket 连接本机运行的守护进程（ws://127.0.0.1:18765）。命令从终端发出，结果回到终端。不需要账号，不走云端，没有遥测。
+
+能做什么
+- 快照页面，拿到可稳定点击、输入的元素引用
+- 填表单、点击、滚动、截图、保存 PDF
+- 读取并捕获网络请求和控制台日志
+- 管理标签页与标签组
+- 按需复用现有 Cookie 和会话
+- 通过 Chrome DevTools Protocol 驱动页面
+
+环境要求
+- Chrome，且同一台机器上已按上面步骤装好 CLI
+- 本地 CLI 未连接时，扩展不执行任何动作
+
+隐私
+所有流量都留在 127.0.0.1。扩展不上传数据，不加载远程代码。隐私政策：https://github.com/sleepinginsummer/agent-browser-cli/blob/main/PRIVACY.md
+
+开源（MIT）：https://github.com/sleepinginsummer/agent-browser-cli

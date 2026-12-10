@@ -1,0 +1,8 @@
+{
+  "extName": {
+    "message": "Agent Browser CLI Bridge"
+  },
+  "extDescription": {
+    "message": "Browser control bridge for agent-browser-cli"
+  }
+}

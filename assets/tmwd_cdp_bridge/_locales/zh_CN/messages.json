@@ -1,0 +1,8 @@
+{
+  "extName": {
+    "message": "Agent Browser CLI Bridge"
+  },
+  "extDescription": {
+    "message": "用于 agent-browser-cli 的浏览器控制桥接扩展"
+  }
+}

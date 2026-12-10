@@ -19,6 +19,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::{mpsc, oneshot, Mutex, Notify};
@@ -32,6 +33,17 @@ const CHROME_EXTENSION_ORIGIN_PREFIX: &str = "chrome-extension://";
 // daemon 在无 CLI/API 业务请求后自动退出，避免浏览器扩展长期保持“已连接”浮层。
 const IDLE_SHUTDOWN_TTL: Duration = Duration::from_secs(300);
 const IDLE_SHUTDOWN_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+/// 等待扩展注册会话的时长，CLI 短命令不应该无限等浏览器上线。
+const SESSION_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+/// 不依赖 CLI 参数的内部探测（扩展能力查询、关标签页、读标题等）使用的预算。
+const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// WebSocket 监听的真实结果。health/doctor 只认这个值，不再拿配置值冒充。
+#[derive(Debug, Clone, Default)]
+struct WsBinding {
+    bound_port: Option<u16>,
+    error: Option<String>,
+}
 
 #[derive(Clone)]
 pub struct AppState {
@@ -42,6 +54,9 @@ pub struct AppState {
     sessions_ready: Arc<Notify>,
     extension_port: u16,
     api_token: String,
+    ws_binding: Arc<Mutex<WsBinding>>,
+    conn_seq: Arc<AtomicU64>,
+    cleanup_started: Arc<AtomicBool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -53,6 +68,8 @@ struct ScanRequest {
     profile: Option<String>,
     #[serde(default)]
     text_only: bool,
+    #[serde(default = "default_page_timeout")]
+    timeout: f64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -69,6 +86,8 @@ struct ExecRequest {
     wait_timeout: f64,
     #[serde(default = "default_wait_interval")]
     wait_interval: f64,
+    #[serde(default = "default_page_timeout")]
+    timeout: f64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -307,6 +326,11 @@ fn default_high_level_timeout() -> f64 {
     30.0
 }
 
+/// exec/scan 的页面脚本预算，与 CLI 的 `--timeout` 默认值保持一致。
+fn default_page_timeout() -> f64 {
+    60.0
+}
+
 fn default_screenshot_format() -> String {
     "png".to_string()
 }
@@ -359,6 +383,9 @@ pub async fn run_daemon() -> Result<()> {
         sessions_ready: Arc::new(Notify::new()),
         extension_port,
         api_token,
+        ws_binding: Arc::new(Mutex::new(WsBinding::default())),
+        conn_seq: Arc::new(AtomicU64::new(1)),
+        cleanup_started: Arc::new(AtomicBool::new(false)),
     };
 
     let ws_state = state.clone();
@@ -371,6 +398,12 @@ pub async fn run_daemon() -> Result<()> {
     let idle_state = state.clone();
     tokio::spawn(async move {
         monitor_idle_shutdown(idle_state).await;
+    });
+
+    // token 文件被外部清理后 CLI 会整条链路 401，这里让 daemon 自己把文件补回来。
+    let token_state = state.clone();
+    tokio::spawn(async move {
+        keep_api_token_file(token_state).await;
     });
 
     let app = build_api_router(state.clone());
@@ -479,12 +512,50 @@ fn build_ws_router(state: AppState) -> Router {
 
 async fn run_ws_server(state: AppState) -> Result<()> {
     let extension_port = state.extension_port;
-    let app = build_ws_router(state);
+    let app = build_ws_router(state.clone());
     let addr: SocketAddr = format!("{HOST}:{extension_port}").parse()?;
-    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let listener = match tokio::net::TcpListener::bind(addr).await {
+        Ok(listener) => listener,
+        Err(err) => {
+            let message = format!("监听 {addr} 失败: {err}");
+            let mut binding = state.ws_binding.lock().await;
+            binding.bound_port = None;
+            binding.error = Some(message.clone());
+            return Err(anyhow!(message));
+        }
+    };
+    {
+        let mut binding = state.ws_binding.lock().await;
+        binding.bound_port = Some(extension_port);
+        binding.error = None;
+    }
     println!("WebSocket server running on ws://{addr}");
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+/// daemon 启动时写过一次 token；文件被清理后在运行期补回，避免 CLI 永久 401。
+async fn keep_api_token_file(state: AppState) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let Ok(path) = config::api_token_path() else {
+            continue;
+        };
+        let missing = match fs::metadata(&path) {
+            Ok(meta) => meta.len() == 0,
+            Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+        };
+        if !missing {
+            continue;
+        }
+        match config::save_api_token(&state.api_token) {
+            Ok(()) => eprintln!(
+                "API token 文件已丢失，已按当前 token 重新写入: {}",
+                path.display()
+            ),
+            Err(err) => eprintln!("API token 文件补写失败: {err}"),
+        }
+    }
 }
 
 fn is_allowed_extension_origin(headers: &HeaderMap) -> bool {
@@ -531,6 +602,8 @@ async fn monitor_idle_shutdown(state: AppState) {
 
 async fn handle_socket(mut socket: WebSocket, state: AppState) {
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    // 每条连接一个序号：会话记住自己由哪条连接注册，旧连接断开时只清理自己的会话。
+    let conn_id = state.conn_seq.fetch_add(1, Ordering::Relaxed);
     let mut registered_ids: Vec<String> = Vec::new();
     loop {
         tokio::select! {
@@ -546,16 +619,49 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
                     continue;
                 }
                 match serde_json::from_str::<WsIncoming>(&text) {
-                    Ok(incoming) => handle_ws_message(incoming, &state, tx.clone(), &mut registered_ids).await,
+                    Ok(incoming) => {
+                        handle_ws_message(
+                            incoming,
+                            &state,
+                            tx.clone(),
+                            &mut registered_ids,
+                            conn_id,
+                        )
+                        .await
+                    }
                     Err(err) => eprintln!("WebSocket 消息解析失败: {err}: {text}"),
                 }
             }
         }
     }
-    let mut driver = state.driver.lock().await;
-    for id in registered_ids {
-        if let Some(session) = driver.sessions.get_mut(&id) {
-            session.disconnected_at = Some(Instant::now());
+    {
+        let mut driver = state.driver.lock().await;
+        let owned: HashSet<String> = registered_ids.into_iter().collect();
+        for id in &owned {
+            if let Some(session) = driver.sessions.get_mut(id) {
+                // 只标记本连接注册的会话。重连后新连接会用新序号重新注册，
+                // 不会被旧连接迟到的清理误标成断开。
+                if session.conn_id == conn_id {
+                    session.disconnected_at = Some(Instant::now());
+                }
+            }
+        }
+        // 挂在断开的连接上的执行请求没必要等到超时，立刻回一条明确错误。
+        let pending_ids: Vec<String> = driver.pending.keys().cloned().collect();
+        for exec_id in pending_ids {
+            let belongs = driver
+                .active_exec_sessions
+                .get(&exec_id)
+                .map(|session_key| owned.contains(session_key))
+                .unwrap_or(false);
+            if !belongs {
+                continue;
+            }
+            if let Some(pending) = driver.pending.remove(&exec_id) {
+                let _ = pending.tx.send(Err(anyhow!("浏览器扩展连接已断开")));
+            }
+            driver.acked.remove(&exec_id);
+            driver.active_exec_sessions.remove(&exec_id);
         }
     }
 }
@@ -572,6 +678,7 @@ async fn handle_ws_message(
     state: &AppState,
     sender: mpsc::UnboundedSender<String>,
     registered_ids: &mut Vec<String>,
+    conn_id: u64,
 ) {
     let mut driver = state.driver.lock().await;
     match incoming {
@@ -633,6 +740,7 @@ async fn handle_ws_message(
                         file_scheme_access,
                         info,
                         sender: sender.clone(),
+                        conn_id,
                         disconnected_at: None,
                     },
                 );
@@ -640,9 +748,12 @@ async fn handle_ws_message(
             state.sessions_ready.notify_waiters();
         }
         WsIncoming::Ack { id } => {
-            driver.acked.insert(id.clone());
-            if let Some(pending) = driver.pending.get_mut(&id) {
-                pending.delivered_at = Some(Instant::now());
+            // 超时后迟到的 ack 已经没有对应 pending，直接丢弃，否则 acked 会无界增长。
+            if driver.pending.contains_key(&id) {
+                driver.acked.insert(id.clone());
+                if let Some(pending) = driver.pending.get_mut(&id) {
+                    pending.delivered_at = Some(Instant::now());
+                }
             }
         }
         WsIncoming::Result {
@@ -699,6 +810,8 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
     let configured_extension_port = config::load_existing()
         .map(|config| config.extension_port)
         .unwrap_or(state.extension_port);
+    let ws_binding = state.ws_binding.lock().await.clone();
+    let matched = ws_binding.bound_port == Some(configured_extension_port);
     Json(json!({
         "ok": true,
         "running": true,
@@ -707,8 +820,10 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
             "api": API_PORT,
             "extension": {
                 "configured": configured_extension_port,
-                "listening": state.extension_port,
-                "matched": configured_extension_port == state.extension_port
+                "listening": ws_binding.bound_port,
+                "bound": ws_binding.bound_port.is_some(),
+                "matched": matched,
+                "error": ws_binding.error
             }
         },
         "connection": {
@@ -1041,6 +1156,7 @@ async fn scan(State(state): State<AppState>, Json(req): Json<ScanRequest>) -> Js
         req.tabs_only,
         SessionSelector::new(req.switch_tab_id, req.browser, req.profile),
         req.text_only,
+        req.timeout,
     )
     .await;
     Json(match result {
@@ -1066,6 +1182,8 @@ async fn exec(State(state): State<AppState>, Json(req): Json<ExecRequest>) -> Js
         &script,
         SessionSelector::new(req.switch_tab_id, req.browser, req.profile),
         req.no_monitor,
+        Duration::from_secs_f64(req.timeout.max(0.1)),
+        0,
     )
     .await;
     Json(match result {
@@ -1101,18 +1219,26 @@ async fn open_tab(State(state): State<AppState>, Json(req): Json<OpenRequest>) -
 
     if resolved.kind == TargetKind::LocalResource {
         let status_payload = json!({ "cmd": "status" }).to_string();
-        let status_result =
-            match execute_page_js(&state, &status_payload, selector.clone(), true).await {
-                Ok(value) => value,
-                Err(err) => {
-                    return Json(json!({
-                        "ok": false,
-                        "error": format!("Could not query extension file capability: {err}"),
-                        "error_code": "extension_upgrade_required",
-                        "details": { "minimum_extension_version": "2.1" }
-                    }))
-                }
-            };
+        let status_result = match execute_page_js(
+            &state,
+            &status_payload,
+            selector.clone(),
+            true,
+            PROBE_TIMEOUT,
+            0,
+        )
+        .await
+        {
+            Ok(value) => value,
+            Err(err) => {
+                return Json(json!({
+                    "ok": false,
+                    "error": format!("Could not query extension file capability: {err}"),
+                    "error_code": "extension_upgrade_required",
+                    "details": { "minimum_extension_version": "2.1" }
+                }))
+            }
+        };
         if let Some(executor_session_key) = status_result.get("session_key").and_then(Value::as_str)
         {
             selector = SessionSelector::new(Some(executor_session_key.to_string()), None, None);
@@ -1163,7 +1289,8 @@ async fn open_tab(State(state): State<AppState>, Json(req): Json<OpenRequest>) -
         "groupTitle": group_title,
     })
     .to_string();
-    let value = match execute_page_js(&state, &payload, selector, true).await {
+    // 打开动作可能异步产生新标签页，给扩展一个收敛窗口；其它脚本不需要。
+    let value = match execute_page_js(&state, &payload, selector, true, PROBE_TIMEOUT, 200).await {
         Ok(value) => value,
         Err(err) => return Json(json!({ "ok": false, "error": err.to_string() })),
     };
@@ -1361,9 +1488,13 @@ async fn close(State(state): State<AppState>, Json(req): Json<CloseRequest>) -> 
         Ok(value) => value,
         Err(err) => return Json(json!({ "ok": false, "error": err.to_string() })),
     };
+    let tab_id_number = match parse_tab_id(&physical_tab_id) {
+        Ok(value) => value,
+        Err(err) => return Json(json!({ "ok": false, "error": err.to_string() })),
+    };
     let payload = json!({
         "cmd": "closeTab",
-        "tabId": physical_tab_id.parse::<i64>().unwrap_or_default(),
+        "tabId": tab_id_number,
     })
     .to_string();
     let result = execute_page_js(
@@ -1371,9 +1502,20 @@ async fn close(State(state): State<AppState>, Json(req): Json<CloseRequest>) -> 
         &payload,
         SessionSelector::new(Some(session_key.clone()), None, None),
         true,
+        PROBE_TIMEOUT,
+        0,
     )
     .await;
-    {
+    // 只有确认标签页真的没了才删本地会话：扩展报错时标签页通常还开着，
+    // 提前删掉会让后续命令一直报“会话未连接”，要等一次 tabs_update 才恢复。
+    let still_tracked = state
+        .driver
+        .lock()
+        .await
+        .sessions
+        .get(&session_key)
+        .is_some_and(Session::is_active);
+    if result.is_ok() || !still_tracked {
         let mut driver = state.driver.lock().await;
         driver.sessions.remove(&session_key);
         driver.snapshots.remove(&session_key);
@@ -1408,6 +1550,10 @@ async fn shutdown(State(state): State<AppState>) -> Json<Value> {
 }
 
 async fn cleanup_on_shutdown(state: &AppState) -> Value {
+    // idle 退出和优雅退出是两条路径，清理只做一次，避免重复给扩展发 debugClearAll。
+    if state.cleanup_started.swap(true, Ordering::SeqCst) {
+        return json!({ "already_cleaned": true });
+    }
     let (snapshot_count, pending_count, active_exec_count, sessions) = {
         let mut driver = state.driver.lock().await;
         let snapshot_count = driver.snapshots.len();
@@ -1428,11 +1574,14 @@ async fn cleanup_on_shutdown(state: &AppState) -> Value {
 
     let mut plugin_results = Vec::new();
     for (session_key, tab_id, sender) in sessions {
+        let Ok(physical_tab_id) = parse_tab_id(&tab_id) else {
+            continue;
+        };
         let exec_id = uuid::Uuid::new_v4().to_string();
         let payload = json!({
             "id": exec_id,
             "code": json!({ "cmd": "debugClearAll" }).to_string(),
-            "tabId": tab_id.parse::<i64>().unwrap_or_default()
+            "tabId": physical_tab_id,
         })
         .to_string();
         let ok = sender.send(payload).is_ok();
@@ -1506,11 +1655,12 @@ async fn update_profile_label(state: &AppState, req: ProfileLabelRequest) -> Res
         )
     };
 
+    let physical_tab_id = parse_tab_id(&tab_id)?;
     let exec_id = Uuid::new_v4().to_string();
     let payload = json!({
         "id": exec_id,
         "code": json!({ "cmd": "setProfileLabel", "label": label }).to_string(),
-        "tabId": tab_id.parse::<i64>().unwrap_or_default()
+        "tabId": physical_tab_id,
     })
     .to_string();
     let (tx, rx) = oneshot::channel();
@@ -1686,28 +1836,43 @@ async fn scan_page(
     tabs_only: bool,
     selector: SessionSelector,
     text_only: bool,
+    timeout: f64,
 ) -> Result<Value> {
-    if selector.tab_id.is_some() || selector.browser.is_some() || selector.profile.is_some() {
-        let session_key = select_tab(state, selector.clone()).await?;
-        state.driver.lock().await.default_session_key = Some(session_key);
-    }
+    let explicit =
+        selector.tab_id.is_some() || selector.browser.is_some() || selector.profile.is_some();
     let tabs = active_tabs(state, true).await;
     if tabs.is_empty() {
         return Ok(
             json!({ "status": "error", "msg": "没有可用的浏览器标签页，查L3记忆分析原因。" }),
         );
     }
-    let default_session_key = state.driver.lock().await.default_session_key.clone();
+    // 读哪个标签页在这里定死：显式选择优先，否则沿用默认/最近会话并写回默认会话，
+    // 保证 metadata.active_tab 和实际读取的页面是同一个。
+    let session_key = if explicit {
+        select_tab(state, selector).await?
+    } else {
+        let key = resolve_session_key(state, None).await?;
+        state.driver.lock().await.default_session_key = Some(key.clone());
+        key
+    };
     let mut result = json!({
         "status": "success",
         "metadata": {
             "tabs_count": tabs.len(),
             "tabs": tabs,
-            "active_tab": default_session_key,
+            "active_tab": session_key,
         }
     });
     if !tabs_only {
-        let content = get_html(state, true, 35000, text_only).await?;
+        let content = get_html(
+            state,
+            &session_key,
+            true,
+            35000,
+            text_only,
+            Duration::from_secs_f64(timeout.max(0.1)),
+        )
+        .await?;
         result["content"] = Value::String(content);
     }
     Ok(result)
@@ -1718,12 +1883,23 @@ async fn execute_page_js(
     script: &str,
     selector: SessionSelector,
     no_monitor: bool,
+    timeout: Duration,
+    grace_ms: u64,
 ) -> Result<Value> {
     let executor_session_key = select_tab(state, selector).await?;
     let before = if no_monitor {
         None
     } else {
-        get_html(state, false, 9_999_999, false).await.ok()
+        get_html(
+            state,
+            &executor_session_key,
+            false,
+            9_999_999,
+            false,
+            timeout,
+        )
+        .await
+        .ok()
     };
     let before_tabs: std::collections::HashSet<String> = active_tabs(state, true)
         .await
@@ -1733,8 +1909,9 @@ async fn execute_page_js(
     let execution = execute_raw_js_with_session(
         state,
         script,
-        Duration::from_secs(15),
+        timeout,
         Some(&executor_session_key),
+        grace_ms,
     )
     .await?;
     let current_session_key = execution.session_key;
@@ -1761,7 +1938,16 @@ async fn execute_page_js(
     }
     if !no_monitor {
         if let Some(before_html) = before {
-            if let Ok(current_html) = get_html(state, false, 9_999_999, false).await {
+            if let Ok(current_html) = get_html(
+                state,
+                &executor_session_key,
+                false,
+                9_999_999,
+                false,
+                timeout,
+            )
+            .await
+            {
                 result["change"] = html::changed_elements(&before_html, &current_html);
             }
         }
@@ -1775,10 +1961,34 @@ struct ExecWithSession {
     tab_id: String,
 }
 
-async fn execute_raw_js(state: &AppState, code: &str, timeout: Duration) -> Result<ExecResult> {
-    Ok(execute_raw_js_with_session(state, code, timeout, None)
-        .await?
-        .result)
+/// 解析执行脚本的目标会话：显式指定优先，否则用默认会话/最近会话/任意活跃会话。
+async fn resolve_session_key(state: &AppState, requested: Option<&str>) -> Result<String> {
+    wait_for_sessions(state, SESSION_WAIT_TIMEOUT).await;
+    let driver = state.driver.lock().await;
+    if let Some(requested) = requested {
+        return driver
+            .sessions
+            .get(requested)
+            .filter(|session| session.is_active())
+            .map(|session| session.session_key.clone())
+            .ok_or_else(|| anyhow!("会话ID {requested} 未连接"));
+    }
+    let active = |key: &Option<String>| {
+        key.as_ref()
+            .and_then(|key| driver.sessions.get(key))
+            .filter(|session| session.is_active())
+            .map(|session| session.session_key.clone())
+    };
+    active(&driver.default_session_key)
+        .or_else(|| active(&driver.latest_session_key))
+        .or_else(|| {
+            driver
+                .sessions
+                .values()
+                .find(|session| session.is_active())
+                .map(|session| session.session_key.clone())
+        })
+        .ok_or_else(|| anyhow!("没有可用的浏览器标签页，查L3记忆分析原因。"))
 }
 
 async fn execute_raw_js_with_session(
@@ -1786,57 +1996,31 @@ async fn execute_raw_js_with_session(
     code: &str,
     timeout: Duration,
     requested_session_key: Option<&str>,
+    grace_ms: u64,
 ) -> Result<ExecWithSession> {
-    let (session_key, tab_id, sender) = {
-        wait_for_sessions(state, Duration::from_secs(5)).await;
+    let session_key = resolve_session_key(state, requested_session_key).await?;
+    let (tab_id, sender) = {
         let driver = state.driver.lock().await;
-        let session_key = if let Some(requested) = requested_session_key {
-            driver
-                .sessions
-                .get(requested)
-                .filter(|session| session.is_active())
-                .map(|session| session.session_key.clone())
-                .ok_or_else(|| anyhow!("会话ID {requested} 未连接"))?
-        } else {
-            driver
-                .default_session_key
-                .as_ref()
-                .and_then(|key| {
-                    driver
-                        .sessions
-                        .get(key)
-                        .filter(|s| s.is_active())
-                        .map(|s| s.session_key.clone())
-                })
-                .or_else(|| {
-                    driver.latest_session_key.as_ref().and_then(|key| {
-                        driver
-                            .sessions
-                            .get(key)
-                            .filter(|s| s.is_active())
-                            .map(|s| s.session_key.clone())
-                    })
-                })
-                .or_else(|| {
-                    driver
-                        .sessions
-                        .values()
-                        .find(|s| s.is_active())
-                        .map(|s| s.session_key.clone())
-                })
-                .ok_or_else(|| anyhow!("没有可用的浏览器标签页，查L3记忆分析原因。"))?
-        };
         let session = driver
             .sessions
             .get(&session_key)
-            .filter(|s| s.is_active())
+            .filter(|session| session.is_active())
             .ok_or_else(|| anyhow!("会话ID {session_key} 未连接"))?;
-        (session_key, session.tab_id.clone(), session.sender.clone())
+        (session.tab_id.clone(), session.sender.clone())
     };
     let exec_id = Uuid::new_v4().to_string();
-    let payload =
-        json!({ "id": exec_id, "code": code, "tabId": tab_id.parse::<i64>().unwrap_or_default() })
-            .to_string();
+    let physical_tab_id: i64 = tab_id
+        .parse()
+        .map_err(|_| anyhow!("标签页 ID 不是数字: {tab_id}"))?;
+    // grace_ms 由调用方声明：只有可能新开标签页的操作才等扩展的收敛窗口，
+    // 缺省 0 表示脚本一返回就回传结果。
+    let payload = json!({
+        "id": exec_id,
+        "code": code,
+        "tabId": physical_tab_id,
+        "graceMs": grace_ms,
+    })
+    .to_string();
     let (tx, rx) = oneshot::channel();
     {
         let mut driver = state.driver.lock().await;
@@ -1894,37 +2078,51 @@ async fn execute_raw_js_with_session(
 
 async fn get_html(
     state: &AppState,
+    session_key: &str,
     cutlist: bool,
     maxchars: usize,
     text_only: bool,
+    timeout: Duration,
 ) -> Result<String> {
-    let opt = html::js_opt_html();
+    let want_lists = cutlist && !text_only;
+    let list_script = if want_lists {
+        html::js_find_main_list()
+    } else {
+        ""
+    };
+    // findMainList 和 optHTML 合并成一次页面调用：少一次往返，也保证裁剪用的
+    // 选择器和这份 HTML 来自同一时刻的 DOM。
     let page_script = format!(
-        "{opt}\nreturn optHTML({});",
-        if text_only { "true" } else { "false" }
+        r#"{list_script}
+{opt}
+let __lists = [];
+// 列表识别失败只放弃裁剪，不能让整次 scan 失败。
+if ({want_lists}) {{ try {{ __lists = findMainList(document.body); }} catch (e) {{ __lists = []; }} }}
+return {{ html: optHTML({text_only}), lists: __lists }};"#,
+        list_script = list_script,
+        opt = html::js_opt_html(),
+        want_lists = want_lists,
+        text_only = text_only,
     );
-    let response = execute_raw_js(state, &page_script, Duration::from_secs(30)).await?;
-    let mut page = response
-        .data
-        .unwrap_or(Value::Null)
-        .as_str()
+    let response =
+        execute_raw_js_with_session(state, &page_script, timeout, Some(session_key), 0).await?;
+    let value = response.result.data.unwrap_or(Value::Null);
+    let raw_html = value
+        .get("html")
+        .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
     if text_only {
-        return Ok(clean_text(&page));
+        return Ok(clean_text(&raw_html));
     }
-    page = html::optimize_html_for_tokens(&page);
-    if cutlist {
-        let list_script = format!(
-            "{}\nreturn findMainList(document.body);",
-            html::js_find_main_list()
-        );
-        let _ = execute_raw_js(state, &list_script, Duration::from_secs(10)).await;
-    }
-    if page.len() > maxchars {
-        page = html::smart_truncate(page, maxchars);
-    }
-    Ok(page)
+    let lists = want_lists.then(|| {
+        value
+            .get("lists")
+            .cloned()
+            .unwrap_or(Value::Array(Vec::new()))
+    });
+    let page = html::optimize_html_for_tokens(&raw_html, lists.as_ref());
+    Ok(html::truncate_to_budget(page, maxchars))
 }
 
 fn clean_text(input: &str) -> String {
@@ -2238,9 +2436,10 @@ async fn snapshot_page(state: &AppState, req: SnapshotRequest) -> Result<Value> 
     // `active_tabs` 返回的是面向 CLI 展示的 TabInfo，其中长 URL 会被截断。
     // snapshot 缓存必须保存完整 URL，否则后续 `@e` 操作会把截断 URL
     // 和页面真实 `location.href` 比较，误判为 `ref expired`。
+    // 读不到真实 URL 时宁可留空（校验会跳过），也不能把截断值写进缓存。
     let snapshot_url = current_location(state, &tab_id, timeout)
         .await
-        .unwrap_or_else(|_| tab.url.clone());
+        .unwrap_or_default();
     {
         let mut driver = state.driver.lock().await;
         let generation = driver
@@ -2441,46 +2640,7 @@ fn attach_details_to_node(node: &mut Value, refs: &HashMap<String, ElementRef>) 
     }
 }
 
-async fn collect_dom_details(
-    state: &AppState,
-    tab_id: &str,
-    refs: &[ElementRef],
-    include_errors: bool,
-    timeout: Duration,
-) -> HashMap<String, ElementDomInfo> {
-    let mut map = HashMap::new();
-    for entry in refs {
-        let detail = match element_dom_info(state, tab_id, entry.backend_dom_node_id, timeout).await
-        {
-            Ok(value) => value,
-            Err(err) => ElementDomInfo {
-                tag: None,
-                text: None,
-                placeholder: None,
-                input_type: None,
-                href: None,
-                disabled: None,
-                readonly: None,
-                checked: None,
-                selected: None,
-                rect: None,
-                selector: None,
-                visible: None,
-                dom_error: include_errors.then(|| err.to_string()),
-            },
-        };
-        map.insert(entry.ref_id.clone(), detail);
-    }
-    map
-}
-
-async fn element_dom_info(
-    state: &AppState,
-    tab_id: &str,
-    backend_dom_node_id: i64,
-    timeout: Duration,
-) -> Result<ElementDomInfo> {
-    let script = r#"function() {
+const ELEMENT_DOM_INFO_FN: &str = r#"function() {
       const el = this;
       const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
       const style = el.ownerDocument.defaultView.getComputedStyle(el);
@@ -2517,27 +2677,30 @@ async fn element_dom_info(
         selector: cssPath(el), visible
       };
     }"#;
-    let value = batch_cdp_call(
-        state,
-        tab_id,
-        vec![
-            json!({ "cmd": "cdp", "method": "DOM.resolveNode", "params": { "backendNodeId": backend_dom_node_id } }),
-            json!({ "cmd": "cdp", "method": "Runtime.callFunctionOn", "params": { "objectId": "$0.object.objectId", "functionDeclaration": script, "returnByValue": true } }),
-        ],
-        timeout,
-    )
-    .await?;
-    let value = value
-        .get("results")
-        .and_then(Value::as_array)
-        .and_then(|items| items.get(1))
-        .or_else(|| value.as_array().and_then(|items| items.get(1)))
-        .and_then(|data| data.get("result").and_then(|r| r.get("value")).cloned())
-        .ok_or_else(|| anyhow!("DOM detail response missing value"))?;
+
+fn missing_dom_info(error: Option<String>) -> ElementDomInfo {
+    ElementDomInfo {
+        tag: None,
+        text: None,
+        placeholder: None,
+        input_type: None,
+        href: None,
+        disabled: None,
+        readonly: None,
+        checked: None,
+        selected: None,
+        rect: None,
+        selector: None,
+        visible: None,
+        dom_error: error,
+    }
+}
+
+fn parse_dom_info_value(value: &Value) -> ElementDomInfo {
     let rect = value
         .get("rect")
         .and_then(|rect| serde_json::from_value::<RectInfo>(rect.clone()).ok());
-    Ok(ElementDomInfo {
+    ElementDomInfo {
         tag: value.get("tag").and_then(Value::as_str).map(str::to_string),
         text: value
             .get("text")
@@ -2566,7 +2729,94 @@ async fn element_dom_info(
             .map(str::to_string),
         visible: value.get("visible").and_then(Value::as_bool),
         dom_error: None,
-    })
+    }
+}
+
+async fn collect_dom_details(
+    state: &AppState,
+    tab_id: &str,
+    refs: &[ElementRef],
+    include_errors: bool,
+    timeout: Duration,
+) -> HashMap<String, ElementDomInfo> {
+    // 每个元素两条 CDP 命令（resolveNode + callFunctionOn），整批只走一次 WS 往返。
+    const MAX_REFS_PER_BATCH: usize = 40;
+    let mut map = HashMap::new();
+    for chunk in refs.chunks(MAX_REFS_PER_BATCH) {
+        let mut commands = Vec::with_capacity(chunk.len() * 2);
+        for entry in chunk {
+            let resolve_index = commands.len();
+            commands.push(json!({
+                "cmd": "cdp",
+                "method": "DOM.resolveNode",
+                "params": { "backendNodeId": entry.backend_dom_node_id }
+            }));
+            commands.push(json!({
+                "cmd": "cdp",
+                "method": "Runtime.callFunctionOn",
+                "params": {
+                    "objectId": format!("${resolve_index}.object.objectId"),
+                    "functionDeclaration": ELEMENT_DOM_INFO_FN,
+                    "returnByValue": true
+                }
+            }));
+        }
+        let results = match batch_cdp_call_partial(state, tab_id, commands, timeout).await {
+            Ok(value) => value
+                .get("results")
+                .and_then(Value::as_array)
+                .cloned()
+                // 扩展对 batch 直接回传 results 数组，而不是 { ok, results }。
+                .or_else(|| value.as_array().cloned())
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+        for (index, entry) in chunk.iter().enumerate() {
+            if let Some(detail) = results
+                .get(index * 2 + 1)
+                .and_then(|data| data.get("result"))
+                .and_then(|result| result.get("value"))
+                .map(parse_dom_info_value)
+            {
+                map.insert(entry.ref_id.clone(), detail);
+                continue;
+            }
+            // 批量里失败的条目单独重试：一个失效节点不该带崩这一批里的其他元素。
+            let detail =
+                match single_dom_info(state, tab_id, entry.backend_dom_node_id, timeout).await {
+                    Ok(detail) => detail,
+                    Err(err) => missing_dom_info(include_errors.then(|| err.to_string())),
+                };
+            map.insert(entry.ref_id.clone(), detail);
+        }
+    }
+    map
+}
+
+async fn single_dom_info(
+    state: &AppState,
+    tab_id: &str,
+    backend_dom_node_id: i64,
+    timeout: Duration,
+) -> Result<ElementDomInfo> {
+    let value = batch_cdp_call(
+        state,
+        tab_id,
+        vec![
+            json!({ "cmd": "cdp", "method": "DOM.resolveNode", "params": { "backendNodeId": backend_dom_node_id } }),
+            json!({ "cmd": "cdp", "method": "Runtime.callFunctionOn", "params": { "objectId": "$0.object.objectId", "functionDeclaration": ELEMENT_DOM_INFO_FN, "returnByValue": true } }),
+        ],
+        timeout,
+    )
+    .await?;
+    let value = value
+        .get("results")
+        .and_then(Value::as_array)
+        .and_then(|items| items.get(1))
+        .or_else(|| value.as_array().and_then(|items| items.get(1)))
+        .and_then(|data| data.get("result").and_then(|result| result.get("value")))
+        .ok_or_else(|| anyhow!("DOM detail response missing value"))?;
+    Ok(parse_dom_info_value(value))
 }
 
 async fn run_target_operation(
@@ -2578,12 +2828,14 @@ async fn run_target_operation(
     options: OperationOptions,
 ) -> Result<Value> {
     let tab_id = select_tab(state, selector).await?;
+    let timeout = Duration::from_secs_f64(options.timeout.max(0.1));
     let before = if options.monitor {
-        get_html(state, false, 9_999_999, false).await.ok()
+        get_html(state, &tab_id, false, 9_999_999, false, timeout)
+            .await
+            .ok()
     } else {
         None
     };
-    let timeout = Duration::from_secs_f64(options.timeout.max(0.1));
     let object_id = resolve_target_object(state, &tab_id, target, timeout).await?;
     let operation = match kind {
         OperationKind::Click => dom_click(state, &tab_id, &object_id, timeout).await?,
@@ -2609,12 +2861,14 @@ async fn run_send_keys_operation(
     options: OperationOptions,
 ) -> Result<Value> {
     let tab_id = select_tab(state, selector).await?;
+    let timeout = Duration::from_secs_f64(options.timeout.max(0.1));
     let before = if options.monitor {
-        get_html(state, false, 9_999_999, false).await.ok()
+        get_html(state, &tab_id, false, 9_999_999, false, timeout)
+            .await
+            .ok()
     } else {
         None
     };
-    let timeout = Duration::from_secs_f64(options.timeout.max(0.1));
     if let Some(target) = payload.get("target").and_then(Value::as_str) {
         let object_id = resolve_target_object(state, &tab_id, target, timeout).await?;
         focus_object(state, &tab_id, &object_id, timeout).await?;
@@ -2644,16 +2898,22 @@ async fn finish_operation(
         .unwrap_or_default();
     let mut result = json!({ "status": "success", "tab_id": physical_tab_id, "session_key": session_key, "operation": operation });
     if let Some(wait_js) = options.wait_js.as_deref() {
-        let wait =
-            wait_for_js_condition(state, wait_js, options.wait_timeout, options.wait_interval)
-                .await?;
+        let wait = wait_for_js_condition(
+            state,
+            &session_key,
+            wait_js,
+            options.wait_timeout,
+            options.wait_interval,
+        )
+        .await?;
         if !wait.get("ok").and_then(Value::as_bool).unwrap_or(false) {
             return Err(anyhow!(json!({ "error": format!("wait-js timeout after {}s", options.wait_timeout), "operation": result["operation"].clone(), "wait": wait }).to_string()));
         }
         result["wait"] = wait;
     }
     if let Some(before_html) = before {
-        match get_html(state, false, 9_999_999, false).await {
+        let timeout = Duration::from_secs_f64(options.timeout.max(0.1));
+        match get_html(state, &session_key, false, 9_999_999, false, timeout).await {
             Ok(after) => result["change"] = html::changed_elements(&before_html, &after),
             Err(err) => result["monitor"] = json!({ "ok": false, "error": err.to_string() }),
         }
@@ -2663,6 +2923,7 @@ async fn finish_operation(
 
 async fn wait_for_js_condition(
     state: &AppState,
+    session_key: &str,
     wait_js: &str,
     timeout: f64,
     interval: f64,
@@ -2691,12 +2952,15 @@ return {{ ok, matched: ok, value, error }};
         timeout_ms = (timeout.max(0.0) * 1000.0) as u64,
         interval_ms = (interval.max(0.02) * 1000.0) as u64,
     );
-    Ok(execute_raw_js(
+    Ok(execute_raw_js_with_session(
         state,
         &script,
         Duration::from_secs_f64(timeout.max(0.1) + 1.0),
+        Some(session_key),
+        0,
     )
     .await?
+    .result
     .data
     .unwrap_or(Value::Null))
 }
@@ -2816,6 +3080,14 @@ async fn session_tab_id(state: &AppState, session_key: &str) -> Result<String> {
         .ok_or_else(|| anyhow!("会话ID {session_key} 未连接"))
 }
 
+/// 扩展的 tabId 必须是数字；解析失败直接报错，不能静默发 tabId=0。
+fn parse_tab_id(tab_id: &str) -> Result<i64> {
+    tab_id
+        .trim()
+        .parse()
+        .map_err(|_| anyhow!("标签页 ID 不是数字: {tab_id}"))
+}
+
 async fn cdp_call(
     state: &AppState,
     session_key: &str,
@@ -2824,7 +3096,7 @@ async fn cdp_call(
     timeout: Duration,
 ) -> Result<CdpCallResult> {
     let tab_id = session_tab_id(state, session_key).await?;
-    let script = json!({ "cmd": "cdp", "tabId": tab_id.parse::<i64>().unwrap_or_default(), "method": method, "params": params }).to_string();
+    let script = json!({ "cmd": "cdp", "tabId": parse_tab_id(&tab_id)?, "method": method, "params": params }).to_string();
     let response = execute_raw_js_on_tab(state, &script, session_key, timeout).await?;
     let value = response.data.or(response.result).unwrap_or(Value::Null);
     match value.get("ok").and_then(Value::as_bool) {
@@ -2856,20 +3128,13 @@ async fn execute_raw_js_on_tab(
     session_key: &str,
     timeout: Duration,
 ) -> Result<ExecResult> {
-    let previous = {
-        let mut driver = state.driver.lock().await;
-        let previous = driver.default_session_key.clone();
-        driver.default_session_key = Some(session_key.to_string());
-        previous
-    };
-    let result = execute_raw_js(state, code, timeout).await;
-    {
-        let mut driver = state.driver.lock().await;
-        if driver.default_session_key.as_deref() == Some(session_key) {
-            driver.default_session_key = previous;
-        }
-    }
-    result
+    // 显式传会话，不再临时改 default_session_key：并发请求下改/还原会互相覆盖，
+    // 甚至把 CDP 命令发到另一个标签页。
+    Ok(
+        execute_raw_js_with_session(state, code, timeout, Some(session_key), 0)
+            .await?
+            .result,
+    )
 }
 
 async fn batch_cdp_call(
@@ -2878,15 +3143,7 @@ async fn batch_cdp_call(
     commands: Vec<Value>,
     timeout: Duration,
 ) -> Result<Value> {
-    let tab_id = session_tab_id(state, session_key).await?;
-    let script = json!({
-        "cmd": "batch",
-        "tabId": tab_id.parse::<i64>().unwrap_or_default(),
-        "commands": commands,
-    })
-    .to_string();
-    let response = execute_raw_js_on_tab(state, &script, session_key, timeout).await?;
-    let value = response.data.or(response.result).unwrap_or(Value::Null);
+    let value = batch_cdp_call_partial(state, session_key, commands, timeout).await?;
     if value.get("ok").and_then(Value::as_bool) == Some(false) {
         return Err(anyhow!(value
             .get("error")
@@ -2895,6 +3152,25 @@ async fn batch_cdp_call(
             .to_string()));
     }
     Ok(value)
+}
+
+/// 和 `batch_cdp_call` 一样发一批 CDP 命令，但 ok:false 时也把已经执行的部分 results
+/// 交回调用方：批量读 DOM 详情时，个别节点失效不该让其余节点一起丢。
+async fn batch_cdp_call_partial(
+    state: &AppState,
+    session_key: &str,
+    commands: Vec<Value>,
+    timeout: Duration,
+) -> Result<Value> {
+    let tab_id = session_tab_id(state, session_key).await?;
+    let script = json!({
+        "cmd": "batch",
+        "tabId": parse_tab_id(&tab_id)?,
+        "commands": commands,
+    })
+    .to_string();
+    let response = execute_raw_js_on_tab(state, &script, session_key, timeout).await?;
+    Ok(response.data.or(response.result).unwrap_or(Value::Null))
 }
 
 async fn resolve_target_object(
@@ -3527,10 +3803,7 @@ async fn extension_control(
     let mut body = serde_json::Map::new();
     body.insert("cmd".to_string(), json!(command));
     let tab_id = session_tab_id(state, session_key).await?;
-    body.insert(
-        "tabId".to_string(),
-        json!(tab_id.parse::<i64>().unwrap_or_default()),
-    );
+    body.insert("tabId".to_string(), json!(parse_tab_id(&tab_id)?));
     if let Value::Object(map) = payload {
         for (key, value) in map {
             body.insert(key, value);
@@ -4031,6 +4304,9 @@ mod tests {
             sessions_ready: Arc::new(Notify::new()),
             extension_port: config::DEFAULT_EXTENSION_PORT,
             api_token: "test-token".to_string(),
+            ws_binding: Arc::new(Mutex::new(WsBinding::default())),
+            conn_seq: Arc::new(AtomicU64::new(1)),
+            cleanup_started: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -4065,6 +4341,7 @@ mod tests {
                     connected_at: None,
                 },
                 sender,
+                conn_id: 1,
                 disconnected_at: None,
             },
         );
@@ -4274,6 +4551,8 @@ mod tests {
                 "return 1",
                 SessionSelector::new(Some("browser-a:profile-a:7".to_string()), None, None),
                 true,
+                Duration::from_secs(5),
+                0,
             )
             .await
         });
@@ -4299,6 +4578,7 @@ mod tests {
             &state,
             sender,
             &mut Vec::new(),
+            1,
         )
         .await;
 
@@ -4368,5 +4648,57 @@ mod tests {
         assert!(version_at_least("2.1.1", "2.1"));
         assert!(!version_at_least("2.0", "2.1"));
         assert!(!version_at_least("unknown", "2.1"));
+    }
+
+    #[tokio::test]
+    async fn late_ack_without_pending_is_dropped() {
+        let state = test_state();
+        let (sender, _receiver) = mpsc::unbounded_channel();
+        let mut registered = Vec::new();
+        handle_ws_message(
+            WsIncoming::Ack {
+                id: "late-ack".to_string(),
+            },
+            &state,
+            sender,
+            &mut registered,
+            1,
+        )
+        .await;
+
+        let driver = state.driver.lock().await;
+        assert!(!driver.acked.contains("late-ack"));
+    }
+
+    #[tokio::test]
+    async fn ack_with_pending_is_tracked() {
+        let state = test_state();
+        {
+            let mut driver = state.driver.lock().await;
+            let (tx, _rx) = oneshot::channel();
+            driver.pending.insert(
+                "exec-1".to_string(),
+                crate::protocol::PendingExec {
+                    delivered_at: None,
+                    tx,
+                },
+            );
+        }
+        let (sender, _receiver) = mpsc::unbounded_channel();
+        let mut registered = Vec::new();
+        handle_ws_message(
+            WsIncoming::Ack {
+                id: "exec-1".to_string(),
+            },
+            &state,
+            sender,
+            &mut registered,
+            1,
+        )
+        .await;
+
+        let driver = state.driver.lock().await;
+        assert!(driver.acked.contains("exec-1"));
+        assert!(driver.pending["exec-1"].delivered_at.is_some());
     }
 }

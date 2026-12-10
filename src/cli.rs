@@ -15,6 +15,21 @@ use std::time::{Duration, Instant};
 
 const HOST: &str = "127.0.0.1";
 const PORT: u16 = 18767;
+/// 页面脚本的预算由服务端按 --timeout 掐断；客户端多等几秒，让服务端的错误信息先返回。
+const REQUEST_GRACE_SECS: f64 = 5.0;
+
+/// monitor 开启后，服务端会把 --timeout 分别用在多段串行脚本上：
+/// exec 是前快照 + 脚本 + 后快照（3 段）；click/fill/send-keys 多一段目标定位（5 段）；
+/// mouse-click 还要再发 3 次鼠标事件（8 段）。客户端等待必须覆盖最坏情况，
+/// 否则页面慢时 CLI 会先断开，拿不到服务端的结果。
+const EXEC_MONITOR_STAGES: f64 = 3.0;
+const TARGET_MONITOR_STAGES: f64 = 5.0;
+const MOUSE_CLICK_MONITOR_STAGES: f64 = 8.0;
+
+/// 客户端最多等多久：串行段数 × --timeout + 额外等待 + 容错。
+fn request_wait_secs(timeout: f64, stages: f64, extra: f64) -> f64 {
+    timeout * stages + extra + REQUEST_GRACE_SECS
+}
 
 #[derive(Debug, Parser)]
 #[command(name = "agent-browser-cli")]
@@ -522,8 +537,9 @@ pub fn run() -> Result<()> {
                     "switch_tab_id": args.tab,
                     "browser": args.browser,
                     "profile": args.profile,
+                    "timeout": args.timeout,
                 })),
-                args.timeout,
+                request_wait_secs(args.timeout, 1.0, 0.0),
             )?);
             Ok(())
         }
@@ -546,8 +562,17 @@ pub fn run() -> Result<()> {
                     "wait_js": args.wait_js,
                     "wait_timeout": args.wait_timeout,
                     "wait_interval": args.wait_interval,
+                    "timeout": args.timeout,
                 })),
-                args.timeout,
+                request_wait_secs(
+                    args.timeout,
+                    if args.monitor {
+                        EXEC_MONITOR_STAGES
+                    } else {
+                        1.0
+                    },
+                    0.0,
+                ),
             )?);
             Ok(())
         }
@@ -569,8 +594,10 @@ pub fn run() -> Result<()> {
             )?);
             Ok(())
         }
-        CommandKind::Click(args) => run_target_command("/click", args),
-        CommandKind::MouseClick(args) => run_target_command("/mouse-click", args),
+        CommandKind::Click(args) => run_target_command("/click", TARGET_MONITOR_STAGES, args),
+        CommandKind::MouseClick(args) => {
+            run_target_command("/mouse-click", MOUSE_CLICK_MONITOR_STAGES, args)
+        }
         CommandKind::Fill(args) => run_fill_command(args),
         CommandKind::SendKeys(args) => run_send_keys_command(args),
         CommandKind::Screenshot(args) => run_screenshot_command(args),
@@ -694,16 +721,57 @@ fn request(method: &str, path: &str, payload: Option<Value>, timeout_secs: f64) 
     Ok(response.json()?)
 }
 
+/// 端口上有没有人监听。只看端口、不看 token：daemon 可能在跑但拒绝当前 token，
+/// 那是另一类问题，不能误判成“没启动”再去起一个新 daemon。
 fn is_server_alive() -> bool {
-    request("GET", "/health", None, 1.0)
+    tcp_listening(PORT)
+}
+
+fn health_running() -> bool {
+    request("GET", "/health", None, 2.0)
         .ok()
-        .and_then(|v| v.get("running").and_then(Value::as_bool))
+        .and_then(|value| value.get("running").and_then(Value::as_bool))
         .unwrap_or(false)
+}
+
+fn ensure_api_access() -> Result<()> {
+    if health_running() {
+        return Ok(());
+    }
+    let response = request("GET", "/health", None, 2.0);
+    match response {
+        Ok(value) => {
+            let error_code = value
+                .get("error_code")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if error_code != "invalid_api_token" {
+                return Ok(());
+            }
+            // token 文件和 daemon 内存里的值对不上。删掉文件后 daemon 会自己补写，
+            // 补写完成即可恢复，不需要用户去杀进程。
+            if let Ok(path) = config::api_token_path() {
+                let _ = fs::remove_file(&path);
+            }
+            for _ in 0..12 {
+                sleep(Duration::from_millis(500));
+                if health_running() {
+                    return Ok(());
+                }
+            }
+            Err(anyhow!(
+                "本地 API 端口 {PORT} 可达，但 api-token 无法通过校验；已等待 daemon 重写 token 仍未恢复，请结束占用该端口的进程后重试"
+            ))
+        }
+        Err(_) => Err(anyhow!(
+            "本地端口 {PORT} 已被占用，但 /health 响应无法解析；可能是其他程序占用了 API 端口，请结束后重试"
+        )),
+    }
 }
 
 fn ensure_server() -> Result<()> {
     if is_server_alive() {
-        return Ok(());
+        return ensure_api_access();
     }
     let lock_path = project_dir().join(".agent-browser-cli.lock");
     let lock = OpenOptions::new()
@@ -720,12 +788,13 @@ fn ensure_server() -> Result<()> {
 
 fn ensure_server_locked() -> Result<()> {
     if is_server_alive() {
-        return Ok(());
+        return ensure_api_access();
     }
     start_server()?;
     let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline {
-        if is_server_alive() {
+        // 端口先于 token 就绪：只有 health 能正常返回才算真的可用。
+        if health_running() {
             return Ok(());
         }
         sleep(Duration::from_millis(200));
@@ -735,9 +804,24 @@ fn ensure_server_locked() -> Result<()> {
     ))
 }
 
+/// daemon.log 只增不减会把日志刷成几十 MB；超过上限时在启动前转存一份最近的备份。
+fn rotate_daemon_log(path: &Path) {
+    const MAX_BYTES: u64 = 5 * 1024 * 1024;
+    let Ok(meta) = fs::metadata(path) else {
+        return;
+    };
+    if meta.len() <= MAX_BYTES {
+        return;
+    }
+    let backup = path.with_extension("log.1");
+    let _ = fs::remove_file(&backup);
+    let _ = fs::rename(path, &backup);
+}
+
 fn start_server() -> Result<()> {
     let exe = env::current_exe()?;
     let log_path = config::ensure_log_file()?;
+    rotate_daemon_log(&log_path);
     let log = OpenOptions::new()
         .create(true)
         .append(true)
@@ -801,9 +885,39 @@ fn print_json(value: Value) {
 
 fn status_value() -> Result<Value> {
     let configured = config::load_or_create()?.extension_port;
-    let value = match request("GET", "/health", None, 1.0) {
-        Ok(value) => enrich_status(value),
-        Err(_) => json!({
+    let response = request("GET", "/health", None, 2.0);
+    let running = response
+        .as_ref()
+        .ok()
+        .and_then(|value| value.get("running").and_then(Value::as_bool))
+        .unwrap_or(false);
+    let value = if running {
+        enrich_status(response.ok().unwrap_or(Value::Null))
+    } else if is_server_alive() {
+        json!({
+            "ok": true,
+            "healthy": false,
+            "summary": "api_access_denied",
+            "message": format!("本地 {PORT} 端口有服务在响应，但当前 api-token 无法访问；daemon 会重写缺失的 token 文件，可重试，或结束占用该端口的进程"),
+            "running": true,
+            "ready": false,
+            "ports": {
+                "api": PORT,
+                "extension": {
+                    "configured": configured,
+                    "listening": null,
+                    "bound": false,
+                    "matched": false,
+                    "error": null
+                }
+            },
+            "connection": {
+                "extension_connected": false,
+                "active_tabs": 0
+            }
+        })
+    } else {
+        json!({
             "ok": true,
             "healthy": false,
             "summary": "daemon_not_running",
@@ -815,14 +929,16 @@ fn status_value() -> Result<Value> {
                 "extension": {
                     "configured": configured,
                     "listening": null,
-                    "matched": false
+                    "bound": false,
+                    "matched": false,
+                    "error": null
                 }
             },
             "connection": {
                 "extension_connected": false,
                 "active_tabs": 0
             }
-        }),
+        })
     };
     Ok(value)
 }
@@ -833,6 +949,15 @@ fn enrich_status(mut value: Value) -> Value {
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let ready = value.get("ready").and_then(Value::as_bool).unwrap_or(false);
+    let bound = value
+        .pointer("/ports/extension/bound")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let ws_error = value
+        .pointer("/ports/extension/error")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
     let matched = value
         .pointer("/ports/extension/matched")
         .and_then(Value::as_bool)
@@ -845,32 +970,47 @@ fn enrich_status(mut value: Value) -> Value {
         .pointer("/connection/active_tabs")
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    let (healthy, summary, message) = if !running {
+    let (healthy, summary, message): (bool, &'static str, String) = if !running {
         (
             false,
             "daemon_not_running",
-            "daemon 未运行；执行 tabs/open/exec/scan 会自动启动，或运行 agent-browser-cli restart 手动启动",
+            "daemon 未运行；执行 tabs/open/exec/scan 会自动启动，或运行 agent-browser-cli restart 手动启动"
+                .to_string(),
         )
+    } else if !bound {
+        let detail = if ws_error.is_empty() {
+            "WebSocket 端口没有监听成功；多半是端口被其他程序占用，换一个插件端口后 restart"
+                .to_string()
+        } else {
+            format!("WebSocket 端口监听失败：{ws_error}；换一个插件端口后 restart")
+        };
+        (false, "extension_port_unavailable", detail)
     } else if !matched {
         (
             false,
             "port_mismatch",
-            "CLI 配置的插件端口和 daemon 实际监听端口不一致；运行 agent-browser-cli restart 让配置生效",
+            "CLI 配置的插件端口和 daemon 实际监听端口不一致；运行 agent-browser-cli restart 让配置生效"
+                .to_string(),
         )
     } else if !extension_connected {
         (
             false,
             "extension_not_connected",
-            "浏览器插件未连接；确认 Chrome 已打开、插件已启用，且插件端口和 CLI 配置一致",
+            "浏览器插件未连接；确认 Chrome 已打开、插件已启用，且插件端口和 CLI 配置一致"
+                .to_string(),
         )
     } else if active_tabs == 0 || !ready {
         (
             false,
             "no_active_tabs",
-            "没有可用的普通网页标签页；请在 Chrome 打开一个 http/https 页面后重试",
+            "没有可用的普通网页标签页；请在 Chrome 打开一个 http/https 页面后重试".to_string(),
         )
     } else {
-        (true, "ready", "daemon、插件连接和浏览器标签页均可用")
+        (
+            true,
+            "ready",
+            "daemon、插件连接和浏览器标签页均可用".to_string(),
+        )
     };
     value["ok"] = json!(true);
     value["healthy"] = json!(healthy);
@@ -913,8 +1053,23 @@ fn doctor_value() -> Result<Value> {
         .and_then(|v| v.pointer("/ports/extension/listening"))
         .and_then(Value::as_u64)
         .and_then(|p| u16::try_from(p).ok());
-    let extension_port_to_check = listening_port.or(configured_port);
-    let extension_port_ok = extension_port_to_check.map(tcp_listening).unwrap_or(false);
+    // daemon 自己报告的绑定结果才是权威：端口上有人监听不等于自家的 WebSocket 起来了。
+    let ws_bound = health
+        .as_ref()
+        .and_then(|v| v.pointer("/ports/extension/bound"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let ws_error = health
+        .as_ref()
+        .and_then(|v| v.pointer("/ports/extension/error"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let extension_port_ok = ws_bound;
+    let port_held_by_other = !ws_bound
+        && configured_port
+            .or(listening_port)
+            .map(tcp_listening)
+            .unwrap_or(false);
     let extension_connected = health
         .as_ref()
         .and_then(|v| v.pointer("/connection/extension_connected"))
@@ -972,7 +1127,15 @@ fn doctor_value() -> Result<Value> {
         "configured_port": configured_port,
         "listening_port": listening_port,
         "port_matched": port_matched,
-        "hint": extension_port_hint(configured_port, listening_port, extension_port_ok, port_conflict)
+        "port_held_by_other": port_held_by_other,
+        "error": ws_error,
+        "hint": extension_port_hint(
+            configured_port,
+            listening_port,
+            extension_port_ok,
+            port_conflict,
+            port_held_by_other
+        )
     }));
     checks.push(json!({
         "name": "health",
@@ -1021,11 +1184,14 @@ fn extension_port_hint(
     listening: Option<u16>,
     extension_port_ok: bool,
     port_conflict: bool,
+    port_held_by_other: bool,
 ) -> Value {
     if port_conflict {
         json!("插件端口不能和 API 端口 18767 相同；运行 agent-browser-cli set-extension-port <port> 修改")
     } else if configured.is_some() && listening.is_some() && configured != listening {
         json!("CLI 配置和 daemon 实际监听端口不一致；运行 agent-browser-cli restart 让配置生效")
+    } else if port_held_by_other {
+        json!("插件端口被其他程序占用，daemon 的 WebSocket 没起来；用 agent-browser-cli set-extension-port <port> 换一个端口后 restart")
     } else if !extension_port_ok {
         json!("当前插件端口未监听；daemon 未启动或 WebSocket 端口启动失败")
     } else {
@@ -1040,7 +1206,6 @@ fn tcp_listening(port: u16) -> bool {
     )
     .is_ok()
 }
-
 #[derive(Debug)]
 struct SkillPlanItem {
     path: PathBuf,
@@ -1294,7 +1459,7 @@ fn run_profile_label_command(args: ProfileLabelCommand) -> Result<()> {
     Ok(())
 }
 
-fn run_target_command(path: &str, args: TargetCommandArgs) -> Result<()> {
+fn run_target_command(path: &str, monitor_stages: f64, args: TargetCommandArgs) -> Result<()> {
     ensure_server()?;
     print_json(request(
         "POST",
@@ -1310,7 +1475,11 @@ fn run_target_command(path: &str, args: TargetCommandArgs) -> Result<()> {
             "wait_interval": args.wait_interval,
             "timeout": args.timeout,
         })),
-        args.timeout + args.wait_timeout + 5.0,
+        request_wait_secs(
+            args.timeout,
+            if args.monitor { monitor_stages } else { 1.0 },
+            args.wait_timeout,
+        ),
     )?);
     Ok(())
 }
@@ -1337,7 +1506,15 @@ fn run_fill_command(args: FillCommandArgs) -> Result<()> {
             "wait_interval": args.wait_interval,
             "timeout": args.timeout,
         })),
-        args.timeout + args.wait_timeout + 5.0,
+        request_wait_secs(
+            args.timeout,
+            if args.monitor {
+                TARGET_MONITOR_STAGES
+            } else {
+                1.0
+            },
+            args.wait_timeout,
+        ),
     )?);
     Ok(())
 }
@@ -1359,7 +1536,15 @@ fn run_send_keys_command(args: SendKeysCommandArgs) -> Result<()> {
             "wait_interval": args.wait_interval,
             "timeout": args.timeout,
         })),
-        args.timeout + args.wait_timeout + 5.0,
+        request_wait_secs(
+            args.timeout,
+            if args.monitor {
+                TARGET_MONITOR_STAGES
+            } else {
+                1.0
+            },
+            args.wait_timeout,
+        ),
     )?);
     Ok(())
 }

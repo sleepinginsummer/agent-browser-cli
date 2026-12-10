@@ -2,6 +2,41 @@
 
 所有重要变更都会记录在这里。日期使用北京时间自然日。
 
+## 未发布
+
+### 安全
+
+- 扩展移除页面侧 DOM 桥（按 `TID` 元素转发 `cookies` / `cdp` 等命令）。此前任意网页都能借它在任意站点读取 Cookie、调用 CDP；现在 content script 只允许查询连接状态。
+
+### 修复
+
+- `exec` / `scan` 的 `--timeout` 现在真正控制页面脚本预算，不再在服务端写死 15 秒 / 30 秒；CLI 会在服务端预算之外再多等 5 秒，让结构化错误先返回。
+- 开 `--monitor` 时服务端最坏会串行跑多段 `--timeout`（exec 3 段，click / fill / send-keys 5 段，mouse-click 8 段）；CLI 的等待预算按这个段数计算，页面慢时不会再提前断开、拿不到结果。
+- `scan` 恢复 Python 版就有的长列表裁剪：保留前几条并插入 `[FAKE ELEMENT]` 提示；此前每次 scan 都会白跑一次 `findMainList` 并把结果丢掉。findMainList 与 HTML 提取合并到同一次页面调用。
+- 删掉页面脚本里遗留的调试 `console.log`：此前每次 `scan` / `get_html` 都会往页面控制台打大对象，污染 agent 读到的 console 输出。
+- `scripts/sync-version.mjs` 改用 `fileURLToPath` 定位仓库根，修掉 Windows 上 URL 路径带盘符导致的发布脚本失败。
+- `--monitor` 恢复真实 diff：按元素签名比较前后 HTML，返回变化元素数量和有代表性的变化片段，不再拿页面开头 2000 字符充数。
+- 所有页面脚本和 CDP 调用显式携带 session_key，不再临时改 `default_session_key`；并发多标签页操作不会串到别的 tab。
+- `close` 只在确认标签页已关闭后删本地会话；扩展报错时保留会话。标签页 ID 解析失败改为明确报错，不再静默发 `tabId=0`。
+- 旧连接断开的清理只作用于自己注册的会话，避免重连竞态把新会话标成断开。
+- `status` / `doctor` 使用 WebSocket 真实绑定结果；端口被其他程序占用时报告 `extension_port_unavailable` / `port_held_by_other`，不再显示“一切正常”。
+- api-token 文件被删除时 daemon 会自动补写，CLI 遇到 401 会等 token 恢复后重试，不再误判成 daemon 未启动并空等 15 秒。
+- `smart_truncate` 统一按字符判断和截断，CJK 页面不再被误标 `[TRUNCATED]` 或超出字符预算。
+- npm 包装层在子进程被信号杀死时返回非 0。
+- daemon 日志超过 5MB 时在启动前转成 `daemon.log.1`。
+- 扩展后台上限：去掉每次 service worker 启动的全量 content script 重注入；daemon 不在时探测改为 1→30 秒退避；只有可能新开标签页的操作才等 200ms 收敛窗口。
+- 页面 HTML 提取里残留的旧项目提示字符串改为中性标记。
+- 删掉 `simphtml_opt.js` 末尾遗留的 `optHTML()` 自调用：注入后原本会先整页分析一次再丢掉结果，等于每次 `scan` / `get_html` 的 DOM 分析翻倍。
+- monitor 的纯删除场景也会报变化：after 侧没有新元素时改在 before 侧找消失的元素，不再谎报 `changed: 0`。
+- 扩展的 `browserId` 改为持久化，service worker 重启后不再生成新 ID 导致会话漂移和 `--browser` 过滤失准。
+- 扩展的 Cookie 去重键补上 path 和分区（CHIPS），同名同域的分区 Cookie 不再被合并丢失。
+- 移除「标题含 streamlit 的页面不接管」这条历史过滤：这类页面现在会正常出现在 `tabs` 里，也能被控制。
+
+## Chrome 扩展 v2.3
+
+- 新增 `_locales`（`en` / `zh_CN`），扩展名称与摘要走 `__MSG_extName__` / `__MSG_extDescription__`，商店可为中文用户展示中文摘要，语言列表新增中文（简体）。
+- 新增 `store-listing/`：商店“概述”正文的中英文文案与发布步骤，概述正文补充一句话安装、手动安装步骤和 skill 安装位置。
+- 移除页面侧 DOM 桥；探测退避；不再在 service worker 启动时全量重注入 content script；`graceMs` 由 daemon 声明收敛窗口。
 ## Chrome 扩展 v2.2
 
 - 调整弹窗布局，将连接配置和 Cookie 列表分为两个标签页，支持跟随系统切换深浅主题。

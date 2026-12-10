@@ -42,6 +42,9 @@ pub struct Session {
     pub file_scheme_access: Option<bool>,
     pub info: TabInfo,
     pub sender: mpsc::UnboundedSender<String>,
+    /// 注册该会话的 WebSocket 连接序号。旧连接断开时只清理自己注册的会话，
+    /// 避免把重连后新连接刚注册的会话误标为断开。
+    pub conn_id: u64,
     pub disconnected_at: Option<Instant>,
 }
 

@@ -51,7 +51,9 @@ function findMainList(startElement = null) {
         }
 
         function describeResult(container, items, selector, score) {
-            if(container&&!container.id)container.id='_ljq'+(window._lci=(window._lci||0)+1);
+            // 容器没有 id 时补一个：daemon 侧 cutlist 靠 "#_ljqN > 选择器" 找回同一个容器，
+            // 去掉这行会让裁剪失去作用域。副作用是活页面会多一个 id 属性（首次分配后保持稳定）。
+            if (container && !container.id) container.id = '_ljq' + (window._lci = (window._lci || 0) + 1);
             const cTag = container ? container.tagName : null;
             const cId = container ? (container.id || '') : '';
             const cClass = container ? (String(container.className || '').trim()) : '';

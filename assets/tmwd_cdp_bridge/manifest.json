@@ -1,8 +1,9 @@
 {
   "manifest_version": 3,
-  "name": "Agent Browser CLI Bridge",
-  "version": "2.2",
-  "description": "Browser control bridge for agent-browser-cli",
+  "name": "__MSG_extName__",
+  "version": "2.3",
+  "description": "__MSG_extDescription__",
+  "default_locale": "en",
   "permissions": [
     "cookies",
     "tabs",

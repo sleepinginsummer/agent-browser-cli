@@ -35,4 +35,9 @@ if (result.error) {
   console.error(result.error.message);
   process.exit(1);
 }
-process.exit(result.status ?? 0);
+if (result.signal) {
+  // 被信号杀死时 status 为 null，不能当成成功退出。
+  console.error(`agent-browser-cli terminated by signal ${result.signal}`);
+  process.exit(1);
+}
+process.exit(result.status ?? 1);

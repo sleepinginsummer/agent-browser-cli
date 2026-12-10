@@ -16,7 +16,7 @@ function createEnhancedDOMCopy() {
     if ((sourceNode.tagName === 'INPUT' || sourceNode.tagName === 'TEXTAREA') && sourceNode.value) clone.setAttribute('value', sourceNode.value);
     if (sourceNode.tagName === 'INPUT' && (sourceNode.type === 'radio' || sourceNode.type === 'checkbox') && sourceNode.checked) clone.setAttribute('checked', '');
     else if (sourceNode.tagName === 'SELECT' && sourceNode.value) clone.setAttribute('data-selected', sourceNode.value);  
-    try { if (sourceNode.matches && sourceNode.matches(':-webkit-autofill')) { clone.setAttribute('data-autofilled', 'true'); if (!sourceNode.value) clone.setAttribute('value', '⚠️受保护-读tmwebdriver_sop的autofill章节提取'); } } catch(e) {}
+    try { if (sourceNode.matches && sourceNode.matches(':-webkit-autofill')) { clone.setAttribute('data-autofilled', 'true'); if (!sourceNode.value) clone.setAttribute('value', '⚠️受保护字段-自动填充'); } } catch(e) {}
 
     const isDropdown = sourceNode.classList?.contains('dropdown-menu') ||   
              /dropdown|menu/i.test(sourceNode.className) || sourceNode.getAttribute('role') === 'menu'; 
@@ -171,12 +171,6 @@ function analyzeNode(node, pPathType='main') {
     if (isOverlay) handleOverlayContainer(childrenInfo, pathType);  
     else handlePartitionContainer(childrenInfo, pathType);  
 
-    console.log(`${isOverlay ? '覆盖' : '划分'}容器:`, node, `子元素数量: ${children.length}`);  
-    console.log('子元素及标记:', children.map(child => ({   
-      element: child,   
-      mark: child.dataset.mark || '无',  
-      info: getNodeInfo ? getNodeInfo(child) : undefined  
-    })));  
     for (const child of children)  
       if (!child.dataset.mark || child.dataset.mark[0] !== 'R') analyzeNode(child, pathType);  
   }  
@@ -185,7 +179,6 @@ function analyzeNode(node, pPathType='main') {
   function handlePartitionContainer(childrenInfo, pathType) {  
     childrenInfo.sort((a, b) => b.area - a.area);
     const totalArea = childrenInfo.reduce((sum, item) => sum + item.area, 0);  
-    console.log(childrenInfo[0].area / totalArea);
     const hasMainElement = childrenInfo.length >= 1 &&   
                           (childrenInfo[0].area / totalArea > 0.5) &&   
                           (childrenInfo.length === 1 || childrenInfo[0].area > childrenInfo[1].area * 2);  
@@ -228,7 +221,6 @@ function analyzeNode(node, pPathType='main') {
     const _efp = document.elementFromPoint(window.innerWidth/2, window.innerHeight/2);
     if (_efp) { let _el = _efp; while (_el) { const _h = childrenInfo.find(c => c.node.id && c.node.id === _el.id); if (_h) { _h.zIndex = 9999; break; } _el = _el.parentElement; } }
     const sorted = [...childrenInfo].sort((a, b) => b.zIndex - a.zIndex);  
-    console.log('排序后的子元素:', sorted);
     if (sorted.length === 0) return;  
     
     const top = sorted[0];  
@@ -298,7 +290,7 @@ const _fc = [...domCopy.querySelectorAll('*')].filter(el => {
 }).filter((el, _, arr) => !arr.some(o => o !== el && o.contains(el)))
   .sort((a, b) => (getNodeInfo(b).rect.width * getNodeInfo(b).rect.height) - (getNodeInfo(a).rect.width * getNodeInfo(a).rect.height))
   .slice(0, 2);
-_fc.forEach(el => { const r = getNodeInfo(el).rect; console.log('[simphtml] Hoisted fixed dialog:', el.tagName + (el.id ? '#'+el.id : '') + (el.className ? '.'+String(el.className).split(' ')[0] : ''), Math.round(r.width)+'x'+Math.round(r.height), Math.round(100*r.width*r.height/viewportArea)+'%'); el.parentNode.removeChild(el); domCopy.appendChild(el); });
+_fc.forEach(el => { el.parentNode.removeChild(el); domCopy.appendChild(el); });
 const result = analyzeNode(domCopy); 
 domCopy.querySelectorAll('[data-mark^="R:"]').forEach(el=>el.parentNode?.removeChild(el));  
 let root = domCopy;  
@@ -321,4 +313,3 @@ root.querySelectorAll('iframe').forEach(f => {
 });
 return root.outerHTML;
     }
-optHTML()
