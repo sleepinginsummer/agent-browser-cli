@@ -1,6 +1,6 @@
 {
   "name": "@sleepinsummer/agent-browser-cli",
-  "version": "0.3.7",
+  "version": "0.3.8",
   "description": "Agent-oriented browser sensing and control CLI backed by a native Rust daemon.",
   "license": "MIT",
   "bin": {
@@ -25,11 +25,11 @@
     "postinstall": "node npm/postinstall.js"
   },
   "optionalDependencies": {
-    "@sleepinsummer/agent-browser-cli-darwin-arm64": "0.3.7",
-    "@sleepinsummer/agent-browser-cli-darwin-x64": "0.3.7",
-    "@sleepinsummer/agent-browser-cli-linux-x64": "0.3.7",
-    "@sleepinsummer/agent-browser-cli-linux-arm64": "0.3.7",
-    "@sleepinsummer/agent-browser-cli-win32-x64": "0.3.7"
+    "@sleepinsummer/agent-browser-cli-darwin-arm64": "0.3.8",
+    "@sleepinsummer/agent-browser-cli-darwin-x64": "0.3.8",
+    "@sleepinsummer/agent-browser-cli-linux-x64": "0.3.8",
+    "@sleepinsummer/agent-browser-cli-linux-arm64": "0.3.8",
+    "@sleepinsummer/agent-browser-cli-win32-x64": "0.3.8"
   },
   "engines": {
     "node": ">=18"
