@@ -666,8 +666,18 @@ function normalizeOpenUrl(url) {
 async function handleBatch(msg, sender) {
   const R = [];
   const touchedSessions = new Set();
-  const resolve$N = (params) => JSON.parse(JSON.stringify(params || {}).replace(/"\$(\d+)\.([^"]+)"/g,
-    (_, i, path) => { let v = R[+i]; for (const k of path.split('.')) v = v[k]; return JSON.stringify(v); }));
+  const resolve$N = (params) => {
+    const text = JSON.stringify(params || {}).replace(/"\$(\d+)\.([^"]+)"/g, (_, i, path) => {
+      let value = R[+i];
+      for (const key of path.split('.')) {
+        if (value === null || value === undefined) break;
+        value = value[key];
+      }
+      if (value === undefined) throw new Error(`batch 引用 $${i}.${path} 取不到值，上一条命令可能失败了`);
+      return JSON.stringify(value);
+    });
+    return JSON.parse(text);
+  };
   try {
     for (const c of msg.commands) {
       if (c.tabId === undefined && msg.tabId !== undefined) c.tabId = msg.tabId;
@@ -852,8 +862,16 @@ function buildExecScript(code, errorHandler) {
       if (lastLine.startsWith('return')) {
         r = await (new AsyncFunction(jsCode))();
       } else {
-        try { r = eval(jsCode); if (r instanceof Promise) r = await r; } catch (e) {
-          if (e instanceof SyntaxError && (/return/i.test(e.message) || /await/i.test(e.message))) { r = await (new AsyncFunction(_air(jsCode)))(); } else throw e;
+        try {
+          r = eval(jsCode);
+          if (r instanceof Promise) r = await r;
+        } catch (e) {
+          if (!(e instanceof SyntaxError)) throw e;
+          // eval 不接受顶层 return：这段是“语句体”，整段按函数体执行。
+          // 只在最后一行补 return 会把单行多语句脚本截成第一句。
+          if (/return/i.test(e.message)) r = await (new AsyncFunction(jsCode))();
+          else if (/await/i.test(e.message)) r = await (new AsyncFunction(_air(jsCode)))();
+          else throw e;
         }
       }
       return { ok: true, data: smartProcessResult(r) };
