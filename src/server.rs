@@ -1826,6 +1826,28 @@ async fn wait_for_sessions(state: &AppState, timeout: Duration) -> bool {
     }
 }
 
+/// 等指定标签页的会话出现。`open` 之后要等扩展下一次 tabs_update 才把新标签页推给 daemon，
+/// 这里给显式 `--tab` 一个短暂等待，避免刚打开就操作时报“会话未连接”。
+async fn wait_for_tab_session(state: &AppState, tab_id: &str, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let found = {
+            let driver = state.driver.lock().await;
+            driver.sessions.values().any(|session| {
+                session.is_active() && (session.tab_id == tab_id || session.session_key == tab_id)
+            })
+        };
+        if found || Instant::now() >= deadline {
+            return;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        tokio::select! {
+            _ = state.sessions_ready.notified() => {}
+            _ = tokio::time::sleep(remaining.min(Duration::from_millis(100))) => {}
+        }
+    }
+}
+
 async fn has_active_sessions(state: &AppState) -> bool {
     let driver = state.driver.lock().await;
     driver.sessions.values().any(|s| s.is_active())
@@ -2967,6 +2989,10 @@ return {{ ok, matched: ok, value, error }};
 
 async fn select_tab(state: &AppState, selector: SessionSelector) -> Result<String> {
     wait_for_sessions(state, Duration::from_secs(5)).await;
+    // 刚 open 的标签页要等扩展推 tabs_update；显式 --tab 先给它一点注册时间。
+    if let Some(tab_id) = selector.tab_id.as_deref() {
+        wait_for_tab_session(state, tab_id, Duration::from_millis(1500)).await;
+    }
     let mut driver = state.driver.lock().await;
     let mut matches: Vec<&Session> = driver
         .sessions
@@ -3520,13 +3546,42 @@ async fn dispatch_keys(
     if segments.is_empty() {
         return Err(anyhow!("send-keys: keys is required"));
     }
-    let mut dispatched = 0;
-    for segment in segments {
-        let key = parse_key_segment(segment, platform)?;
-        dispatch_key_segment(state, tab_id, key, timeout).await?;
-        dispatched += 1;
+    // 后台标签页的 renderer 没有输入焦点，CDP 键盘事件会被静默丢弃。
+    // 临时打开焦点模拟再发送，页面只是“以为”自己在前台，不会把用户的窗口切走。
+    let focus_emulated = cdp_call(
+        state,
+        tab_id,
+        "Emulation.setFocusEmulationEnabled",
+        json!({ "enabled": true }),
+        timeout,
+    )
+    .await
+    .map(|result| result.ok)
+    .unwrap_or(false);
+
+    let dispatch = async {
+        let mut dispatched = 0;
+        for segment in segments {
+            let key = parse_key_segment(segment, platform)?;
+            dispatch_key_segment(state, tab_id, key, timeout).await?;
+            dispatched += 1;
+        }
+        Ok::<usize, anyhow::Error>(dispatched)
     }
-    Ok(json!({ "success": true, "dispatched": dispatched }))
+    .await;
+
+    if focus_emulated {
+        let _ = cdp_call(
+            state,
+            tab_id,
+            "Emulation.setFocusEmulationEnabled",
+            json!({ "enabled": false }),
+            timeout,
+        )
+        .await;
+    }
+
+    dispatch.map(|dispatched| json!({ "success": true, "dispatched": dispatched }))
 }
 
 #[derive(Debug, Clone)]

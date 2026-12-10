@@ -15,6 +15,8 @@
 - `scan` 恢复 Python 版就有的长列表裁剪：保留前几条并插入 `[FAKE ELEMENT]` 提示；此前每次 scan 都会白跑一次 `findMainList` 并把结果丢掉。findMainList 与 HTML 提取合并到同一次页面调用。
 - 删掉页面脚本里遗留的调试 `console.log`：此前每次 `scan` / `get_html` 都会往页面控制台打大对象，污染 agent 读到的 console 输出。
 - `scripts/sync-version.mjs` 改用 `fileURLToPath` 定位仓库根，修掉 Windows 上 URL 路径带盘符导致的发布脚本失败。
+- 刚 `open` 的标签页立刻用 `--tab` 操作时，会先等扩展推送会话（最多 1.5 秒），不再偶发报“会话ID 未连接”。
+- `send-keys` 在后台标签页不再静默无效：发送前临时开启焦点模拟，键盘事件能送进页面，结束后恢复，且不会把用户的标签页切到前台。
 - `--monitor` 恢复真实 diff：按元素签名比较前后 HTML，返回变化元素数量和有代表性的变化片段，不再拿页面开头 2000 字符充数。
 - 所有页面脚本和 CDP 调用显式携带 session_key，不再临时改 `default_session_key`；并发多标签页操作不会串到别的 tab。
 - `close` 只在确认标签页已关闭后删本地会话；扩展报错时保留会话。标签页 ID 解析失败改为明确报错，不再静默发 `tabId=0`。
