@@ -1688,3 +1688,23 @@ fn run_save_pdf_command(args: SavePdfArgs) -> Result<()> {
     )?);
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_wait_covers_monitor_stages() {
+        // 不开 monitor：只有一段脚本预算。
+        assert_eq!(request_wait_secs(60.0, 1.0, 0.0), 65.0);
+        // exec --monitor：前快照 + 脚本 + 后快照。
+        assert_eq!(request_wait_secs(60.0, EXEC_MONITOR_STAGES, 0.0), 185.0);
+        // click / fill / send-keys --monitor，外加 wait-js 的 3 秒。
+        assert_eq!(request_wait_secs(30.0, TARGET_MONITOR_STAGES, 3.0), 158.0);
+        // mouse-click --monitor：再多 3 次鼠标事件。
+        assert_eq!(
+            request_wait_secs(30.0, MOUSE_CLICK_MONITOR_STAGES, 3.0),
+            248.0
+        );
+    }
+}
