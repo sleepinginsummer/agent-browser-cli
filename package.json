@@ -2,7 +2,7 @@
   "name": "@sleepinsummer/agent-browser-cli",
   "version": "0.3.8",
   "description": "Agent-oriented browser sensing and control CLI backed by a native Rust daemon.",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "bin": {
     "agent-browser-cli": "npm/bin/agent-browser-cli.js"
   },

@@ -2,7 +2,7 @@
 name = "agent-browser-cli"
 version = "0.3.8"
 edition = "2021"
-license = "MIT"
+license-file = "LICENSE"
 
 [[bin]]
 name = "agent-browser-cli"

@@ -34,6 +34,7 @@ fs.rmSync(outDir, { recursive: true, force: true });
 fs.mkdirSync(binDir, { recursive: true });
 const outBinary = path.join(binDir, `agent-browser-cli${meta.ext}`);
 fs.copyFileSync(binaryPath, outBinary);
+fs.copyFileSync(path.resolve("LICENSE"), path.join(outDir, "LICENSE"));
 
 // 平台包发布的是运行二进制，默认移除符号表以减小 npm 包体积；本地 target/release 保持不变，便于排查。
 if (process.env.AGENT_BROWSER_CLI_SKIP_STRIP !== "1") {
@@ -55,7 +56,7 @@ fs.writeFileSync(
       publishConfig: { access: "public", provenance: true },
       os: meta.os,
       cpu: meta.cpu,
-      files: ["bin"]
+      files: ["bin", "LICENSE"]
     },
     null,
     2
