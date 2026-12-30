@@ -205,8 +205,15 @@
     for (const event of ['input','change']) el.dispatchEvent(new w.Event(event,{bubbles:true,composed:true}));
     if (o.ensure) {
       if (el[key] !== next) throw Error('VALUE_REVERTED: fill value was not retained');
-      // 等待一轮宏任务与一帧渲染，捕获 React/Vue 受控组件异步把值弹回旧值的情况。
-      await new Promise(resolve => setTimeout(() => (w.requestAnimationFrame ? w.requestAnimationFrame(() => resolve()) : resolve()), 0));
+      // 先让受控组件处理输入。后台页暂停绘制，等待动画帧会让已完成的写入误报超时。
+      await new Promise(resolve => w.setTimeout(resolve, 0));
+      if (!el.ownerDocument.hidden && w.requestAnimationFrame) {
+        await new Promise(resolve => {
+          // 处理等待期间切换到后台或页面停止绘制的情况。
+          const timer = w.setTimeout(() => { w.cancelAnimationFrame(frame); resolve(); }, 100);
+          const frame = w.requestAnimationFrame(() => { w.clearTimeout(timer); resolve(); });
+        });
+      }
       if (el.isConnected && el[key] !== next) throw Error('VALUE_REVERTED: fill value was reverted after frame');
     }
     return {success:true, tag, mode:editable ? 'contenteditable' : 'value', value_length:o.value.length};

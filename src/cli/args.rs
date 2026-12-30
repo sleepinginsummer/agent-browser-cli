@@ -385,13 +385,7 @@ mod tests {
             "--stable-ms",
             "300",
         ]));
-        assert!(!parses(&[
-            "cli",
-            "snapshot",
-            "--depth",
-            "3",
-            "--controls",
-        ]));
+        assert!(!parses(&["cli", "snapshot", "--depth", "3", "--controls"]));
     }
 
     #[test]

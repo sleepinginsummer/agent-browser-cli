@@ -967,7 +967,10 @@ pub fn run() -> Result<()> {
                 wait_url,
                 wait_new_tab,
             } = args;
-            let match_request = match_request.as_deref().map(parse_match_request).transpose()?;
+            let match_request = match_request
+                .as_deref()
+                .map(parse_match_request)
+                .transpose()?;
             if match_request.is_some()
                 && wait_response
                     .as_deref()

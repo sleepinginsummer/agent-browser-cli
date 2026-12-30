@@ -192,4 +192,16 @@ test('strict locators, nested frames, shadow roots, CDP refs and actionability',
   await evaluate(`${locator}(${JSON.stringify({action:'click', role:'button', context:'订单 6',
     ensure:true, waitMs:300, intervalMs:25})}).run()`);
   assert.equal(await clicks(), 2);
+
+  // 后台标签会暂停动画帧。已派发的填写必须返回核验结果，不能再次写入。
+  await evaluate(`document.body.innerHTML = '<input id="background">';
+    window.inputs = 0; document.querySelector('#background').oninput = () => window.inputs++`);
+  await call('Target.createTarget', {url:'about:blank', background:false});
+  assert.equal(await evaluate('document.hidden'), true);
+  const result = await Promise.race([
+    action({action:'fill', css:'#background', value:'保存一次', waitMs:4000}),
+    new Promise(resolve => setTimeout(() => resolve('后台填写超时'), 5000).unref()),
+  ]);
+  assert.equal(result.success, true, JSON.stringify(result));
+  assert.deepEqual(await evaluate(`[document.querySelector('#background').value, window.inputs]`), ['保存一次', 1]);
 });
