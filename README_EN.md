@@ -11,7 +11,7 @@ Real Chrome session reuse · Millisecond Rust CLI · Semantic locators · Idempo
   <a href="https://github.com/sleepinginsummer/agent-browser-cli"><img src="https://img.shields.io/badge/CLI-agent--browser--cli-2ea44f" alt="CLI agent-browser-cli"></a>
   <a href="https://github.com/sleepinginsummer/agent-browser-cli/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="License MITNC-1.0"></a>
   <a href="https://github.com/sleepinginsummer/agent-browser-cli"><img src="https://img.shields.io/badge/sys-win%2Fmac%2Flinux-0078D6?labelColor=0078D6&color=C0C0C0" alt="sys win/mac/linux"></a>
-  <a href="https://github.com/sleepinginsummer/agent-browser-cli/releases"><img src="https://img.shields.io/badge/release-v1.0.0-orange" alt="release v1.0.0"></a>
+  <a href="https://github.com/sleepinginsummer/agent-browser-cli/releases/latest"><img src="https://img.shields.io/github/v/release/sleepinginsummer/agent-browser-cli?color=orange&amp;label=release" alt="Latest stable release"></a>
   <a href="https://github.com/sleepinginsummer/agent-browser-cli/pulls"><img src="https://img.shields.io/badge/PRs-welcome-brightgreen" alt="PRs welcome"></a>
 </p>
 
