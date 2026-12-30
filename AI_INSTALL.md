@@ -6,13 +6,12 @@
 请帮我安装 agent-browser-cli：https://github.com/sleepinginsummer/agent-browser-cli
 
 要求：
-1. 优先使用 npm 安装：npm install -g @sleepinsummer/agent-browser-cli。
-2. 先询问我希望把 Chrome 扩展解压到哪个本地目录。
-3. 从 GitHub 最新 Release 下载 `chrome-extensions.zip`，解压到我指定的目录，并指导我在 Chrome 中加载解压后的 `browser_bridge` 扩展目录。
-4. 如果之前已经加载过扩展，必须在 chrome://extensions 里重新加载该扩展，确保最新 `config.js`、`content.js` 和 `background.js` 生效。
-5. skill 从 npm 包内置的 `skills/agent-browser-cli` 复制安装，不需要从 GitHub 下载 SKILL.md；先执行 `agent-browser-cli install-skill --dry-run` 展示安装计划，向我确认后再执行 `agent-browser-cli install-skill`。
-6. 执行 agent-browser-cli status、doctor、tabs、open 验证可用。
-7. 如果 npm 平台包暂不支持当前系统，再回退到源码构建：cargo build --release。
+1. 优先使用 npm 安装：npm install -g @sleepinsummer/agent-browser-cli，并用 `agent-browser-cli --version` 核对版本。
+2. 优先引导我从 Chrome 应用商店安装扩展（https://chrome.google.com/webstore/detail/lagdcijjomlmjdankfoejpnmcajpencl）；如无法访问商店或需安装离线/开发版，再询问我希望解压到哪个本地目录，从 GitHub 最新 Release 下载 `chrome-extensions.zip` 解压并指导我在 Chrome 中加载 `browser_bridge` 目录。
+3. 如果之前已经加载过旧版扩展，必须在 chrome://extensions 里移除旧版或重新加载，确保最新 `config.js`、`content.js` 和 `background.js` 生效。
+4. skill 从 npm 包内置的 `skills/agent-browser-cli` 复制安装，不需要从 GitHub 下载 SKILL.md；先执行 `agent-browser-cli install-skill --dry-run` 展示安装计划，向我确认后再执行 `agent-browser-cli install-skill`。
+5. 执行 `agent-browser-cli --version`、`capabilities`、`status`、`doctor`、`tabs`、`open` 验证可用。
+6. 如果 npm 平台包暂不支持当前系统，再回退到源码构建：cargo build --release。
 ```
 
 ## 1. 安装 CLI
@@ -31,6 +30,7 @@ agent-browser-cli --help
 @sleepinsummer/agent-browser-cli-darwin-arm64
 @sleepinsummer/agent-browser-cli-darwin-x64
 @sleepinsummer/agent-browser-cli-linux-x64
+@sleepinsummer/agent-browser-cli-linux-arm64
 @sleepinsummer/agent-browser-cli-win32-x64
 ```
 
@@ -55,7 +55,13 @@ cargo build --release
 
 ## 2. 加载 Chrome 扩展
 
-先询问用户希望把扩展解压到哪个本地目录，例如：
+**方式一（推荐）：从 Chrome 应用商店安装**
+
+直接打开 [Chrome 应用商店扩展页](https://chrome.google.com/webstore/detail/lagdcijjomlmjdankfoejpnmcajpencl) 点击安装，装完即用，无需手工配置。
+
+**方式二：离线包 / 开发版手动加载**
+
+如果无法访问应用商店或需要测试开发版，先询问用户希望把扩展解压到哪个本地目录，例如：
 
 ```text
 请告诉我 Chrome 扩展希望解压到哪个目录，例如 ~/agent-browser-cli-extension。
@@ -144,6 +150,8 @@ agent-browser-cli install-skill --yes
 ## 4. 验证
 
 ```bash
+agent-browser-cli --version
+agent-browser-cli capabilities
 agent-browser-cli status
 agent-browser-cli doctor
 agent-browser-cli tabs
