@@ -21,6 +21,8 @@
 
 </div>
 
+https://github.com/user-attachments/assets/332bd134-daa1-4cba-9586-773a5055dfa2
+
 ## 它是什么
 
 平时让 AI 帮你操作网页后台、查线上数据、填复杂表单时，最烦的就是两件事：**要么每次重开一个没登录态的空白浏览器，要么一次操作等好几秒、还把整页几万行 HTML 全塞进上下文烧光 Token。**

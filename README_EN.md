@@ -21,6 +21,8 @@ Real Chrome session reuse · Millisecond Rust CLI · Semantic locators · Idempo
 
 </div>
 
+https://github.com/user-attachments/assets/332bd134-daa1-4cba-9586-773a5055dfa2
+
 ## What It Is
 
 When AI agents operate real web apps, two things usually get in the way: **either the tool launches a fresh browser without your login state, or every action takes seconds while dumping tens of thousands of HTML lines into context.**
