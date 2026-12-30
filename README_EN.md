@@ -111,6 +111,8 @@ cargo build --release
 3. Not sure if the extension or port is connected? Ask your AI to run `agent-browser-cli doctor` or follow [AI_INSTALL.md](AI_INSTALL.md) step by step.
 4. Upgrading to `v1.0.0`: the extension moved to `assets/browser_bridge` (v2.4, adding `webNavigation` for accurate new-tab source tracking). Remove any older copy before loading the new one.
 
+Once the extension connects, `open <url>` and `profile-label` work even when Chrome only has a New Tab page. `status` reports `no_active_tabs` until a page is available for commands such as `click`.
+
 ---
 
 Detailed docs: [docs/actions.md](docs/actions.md), [docs/locators.md](docs/locators.md), [docs/frames.md](docs/frames.md), [docs/workflows.md](docs/workflows.md), and [docs/performance.md](docs/performance.md).

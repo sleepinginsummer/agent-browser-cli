@@ -1524,7 +1524,7 @@ fn enrich_status(mut value: Value) -> Value {
         (
             false,
             "no_active_tabs",
-            "没有可用的普通网页标签页；请在 Chrome 打开一个 http/https 页面后重试".to_string(),
+            "插件已连接，暂无可操作网页。可用 open <网址> 打开第一个网页".to_string(),
         )
     } else {
         (
@@ -1679,7 +1679,7 @@ fn doctor_value() -> Result<Value> {
         "name": "active_tabs",
         "ok": active_tabs > 0,
         "active_tabs": active_tabs,
-        "hint": if active_tabs > 0 { Value::Null } else { json!("Chrome 需要至少打开一个普通 http/https/file 网页标签页") }
+        "hint": if active_tabs > 0 { Value::Null } else if extension_connected { json!("可用 open <网址> 打开第一个网页") } else { json!("请先连接浏览器插件") }
     }));
     checks.push(json!({
         "name": "file_scheme_access",

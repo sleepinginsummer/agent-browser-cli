@@ -111,6 +111,8 @@ cargo build --release
 3. 不确定环境或端口是否连通？直接让 AI 帮你跑 `agent-browser-cli doctor` 排查，或按 [AI_INSTALL.md](AI_INSTALL.md) 一步引导完成。
 4. 升级到 `v1.0.0` 时，扩展目录已从旧路径迁至 `assets/browser_bridge`（v2.4，新增 `webNavigation` 权限用于精准识别新开标签页来源），请移除旧扩展后重新加载，避免同时启用两份。
 
+扩展连接后，即使 Chrome 只有新标签页，也可以直接使用 `open <网址>` 或 `profile-label`。此时 `status` 显示 `no_active_tabs`，打开网页后即可执行 `click` 等页面命令。
+
 ---
 
 更多细节文档见 [docs/actions.md](docs/actions.md)、[docs/locators.md](docs/locators.md)、[docs/frames.md](docs/frames.md)、[docs/workflows.md](docs/workflows.md) 和 [docs/performance.md](docs/performance.md)。

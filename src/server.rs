@@ -121,6 +121,7 @@ struct CloseRequest {
     profile: Option<String>,
 }
 
+mod extension;
 pub(crate) mod locator;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -689,6 +690,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
     }
     {
         let mut driver = state.driver.lock().await;
+        driver.extensions.retain(|_, ext| ext.conn_id != conn_id);
         let owned: HashSet<String> = registered_ids.into_iter().collect();
         for id in &owned {
             if let Some(session) = driver.sessions.get_mut(id) {
@@ -700,16 +702,13 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
             }
         }
         // 挂在断开的连接上的执行请求没必要等到超时，立刻回一条明确错误。
-        let pending_ids: Vec<String> = driver.pending.keys().cloned().collect();
+        let pending_ids: Vec<_> = driver
+            .pending
+            .iter()
+            .filter(|(_, p)| p.conn_id == conn_id)
+            .map(|(id, _)| id.clone())
+            .collect();
         for exec_id in pending_ids {
-            let belongs = driver
-                .active_exec_sessions
-                .get(&exec_id)
-                .map(|session_key| owned.contains(session_key))
-                .unwrap_or(false);
-            if !belongs {
-                continue;
-            }
             if let Some(pending) = driver.pending.remove(&exec_id) {
                 let _ = pending.tx.send(Err(anyhow!("浏览器扩展连接已断开")));
             }
@@ -751,6 +750,27 @@ async fn handle_ws_message(
             file_scheme_access,
             tabs,
         } => {
+            let key = (browser_id.clone(), profile_id.clone());
+            // 忽略旧连接迟到的列表，避免覆盖刚重连的扩展。
+            if driver
+                .extensions
+                .get(&key)
+                .is_some_and(|e| e.conn_id > conn_id)
+            {
+                return;
+            }
+            driver.extensions.insert(
+                key,
+                crate::protocol::Extension {
+                    browser_id: browser_id.clone(),
+                    profile_id: profile_id.clone(),
+                    profile_label: profile_label.clone(),
+                    extension_version,
+                    file_scheme_access,
+                    sender: sender.clone(),
+                    conn_id,
+                },
+            );
             let current: std::collections::HashSet<String> = tabs
                 .iter()
                 .map(|t| {
@@ -800,8 +820,6 @@ async fn handle_ws_message(
                         browser_id: browser_id.clone(),
                         profile_id: profile_id.clone(),
                         profile_label: profile_label.clone(),
-                        extension_version: extension_version.clone(),
-                        file_scheme_access,
                         info,
                         sender: sender.clone(),
                         conn_id,
@@ -904,9 +922,10 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
 
 async fn tabs(State(state): State<AppState>, Query(query): Query<TabsQuery>) -> Json<Value> {
     touch(&state).await;
+    extension::wait_connected(&state).await;
     match active_tabs_filtered(
         &state,
-        true,
+        false,
         query.browser.as_deref(),
         query.profile.as_deref(),
     )
@@ -921,9 +940,21 @@ async fn tabs(State(state): State<AppState>, Query(query): Query<TabsQuery>) -> 
 
 async fn tabtree(State(state): State<AppState>, Query(query): Query<TabtreeQuery>) -> Json<Value> {
     touch(&state).await;
-    wait_for_sessions(&state, Duration::from_secs(5)).await;
+    extension::wait_connected(&state).await;
+    let mut labels = HashMap::new();
     let items: Vec<SessionTreeItem> = {
         let driver = state.driver.lock().await;
+        if query.tab.is_none() {
+            for (key, ext) in &driver.extensions {
+                if query.browser.as_ref().is_none_or(|b| b == &ext.browser_id)
+                    && query.profile.as_ref().is_none_or(|p| {
+                        p == &ext.profile_id || ext.profile_label.as_ref() == Some(p)
+                    })
+                {
+                    labels.insert(key.clone(), ext.profile_label.clone());
+                }
+            }
+        }
         driver
             .sessions
             .values()
@@ -973,6 +1004,13 @@ async fn tabtree(State(state): State<AppState>, Query(query): Query<TabtreeQuery
             .push(item);
     }
 
+    for (browser, profile) in labels.keys() {
+        browser_map
+            .entry(browser.clone())
+            .or_default()
+            .entry(profile.clone())
+            .or_default();
+    }
     let mut browsers: Vec<Value> = browser_map
         .into_iter()
         .map(|(browser_id, profiles)| {
@@ -980,7 +1018,11 @@ async fn tabtree(State(state): State<AppState>, Query(query): Query<TabtreeQuery
                 .into_iter()
                 .map(|(profile_id, mut sessions)| {
                     sessions.sort_by(|a, b| a.tab_id.cmp(&b.tab_id));
-                    let profile_label = sessions.iter().find_map(|s| s.profile_label.clone());
+                    let profile_label = labels
+                        .get(&(browser_id.clone(), profile_id.clone()))
+                        .cloned()
+                        .flatten()
+                        .or_else(|| sessions.iter().find_map(|s| s.profile_label.clone()));
                     let tabs: Vec<Value> = sessions
                         .iter()
                         .map(|s| tabtree_tab_json(s, query.full))
@@ -1122,17 +1164,20 @@ async fn lookup_browser(
     AxumPath(browser_id): AxumPath<String>,
 ) -> Json<Value> {
     touch(&state).await;
-    wait_for_sessions(&state, Duration::from_secs(5)).await;
+    extension::wait_connected(&state).await;
     let driver = state.driver.lock().await;
     let sessions: Vec<&Session> = driver
         .sessions
         .values()
         .filter(|s| s.is_active() && s.browser_id == browser_id)
         .collect();
-    if sessions.is_empty() {
+    let Some(first) = driver
+        .extensions
+        .values()
+        .find(|e| e.browser_id == browser_id)
+    else {
         return Json(json!({ "ok": false, "error": format!("browser {browser_id} 未连接") }));
-    }
-    let first = sessions[0];
+    };
     Json(json!({
         "ok": true,
         "result": {
@@ -1150,7 +1195,7 @@ async fn lookup_profile(
     AxumPath(profile): AxumPath<String>,
 ) -> Json<Value> {
     touch(&state).await;
-    wait_for_sessions(&state, Duration::from_secs(5)).await;
+    extension::wait_connected(&state).await;
     let driver = state.driver.lock().await;
     let sessions: Vec<&Session> = driver
         .sessions
@@ -1160,10 +1205,15 @@ async fn lookup_profile(
                 && (s.profile_id == profile || s.profile_label.as_deref() == Some(profile.as_str()))
         })
         .collect();
-    if sessions.is_empty() {
+    let profiles: Vec<_> = driver
+        .extensions
+        .values()
+        .filter(|e| e.profile_id == profile || e.profile_label.as_ref() == Some(&profile))
+        .collect();
+    if profiles.is_empty() {
         return Json(json!({ "ok": false, "error": format!("profile {profile} 未连接") }));
     }
-    let profile_ids: HashSet<String> = sessions.iter().map(|s| s.profile_id.clone()).collect();
+    let profile_ids: HashSet<String> = profiles.iter().map(|s| s.profile_id.clone()).collect();
     if profile_ids.len() > 1 {
         let matches: Vec<Value> = sessions.iter().map(|s| session_lookup_json(s)).collect();
         return Json(json!({
@@ -1172,8 +1222,8 @@ async fn lookup_profile(
             "matches": matches,
         }));
     }
-    let first = sessions[0];
-    let mut browser_ids: Vec<String> = sessions.iter().map(|s| s.browser_id.clone()).collect();
+    let first = profiles[0];
+    let mut browser_ids: Vec<String> = profiles.iter().map(|s| s.browser_id.clone()).collect();
     browser_ids.sort();
     browser_ids.dedup();
     Json(json!({
@@ -1268,7 +1318,7 @@ async fn open_tab(State(state): State<AppState>, Json(req): Json<OpenRequest>) -
         Ok(resolved) => resolved,
         Err(err) => return Json(open_target_error_json(err)),
     };
-    let mut selector = SessionSelector::new(req.switch_tab_id, req.browser, req.profile);
+    let selector = SessionSelector::new(req.switch_tab_id, req.browser, req.profile);
 
     if resolved.kind == TargetKind::LocalResource
         && (!req.readiness_timeout.is_finite() || req.readiness_timeout <= 0.0)
@@ -1281,17 +1331,14 @@ async fn open_tab(State(state): State<AppState>, Json(req): Json<OpenRequest>) -
         }));
     }
 
+    let target = match extension::select(&state, selector).await {
+        Ok(target) => target,
+        Err(err) => return Json(json!({"ok":false,"error":err.to_string()})),
+    };
     if resolved.kind == TargetKind::LocalResource {
-        let status_payload = json!({ "cmd": "status" }).to_string();
-        let status_result = match execute_page_js(
-            &state,
-            &status_payload,
-            selector.clone(),
-            true,
-            PROBE_TIMEOUT,
-            0,
-        )
-        .await
+        let status = match target
+            .send(&state, json!({"cmd":"status"}), PROBE_TIMEOUT)
+            .await
         {
             Ok(value) => value,
             Err(err) => {
@@ -1303,14 +1350,6 @@ async fn open_tab(State(state): State<AppState>, Json(req): Json<OpenRequest>) -
                 }))
             }
         };
-        if let Some(executor_session_key) = status_result.get("session_key").and_then(Value::as_str)
-        {
-            selector = SessionSelector::new(Some(executor_session_key.to_string()), None, None);
-        }
-        let status = status_result
-            .get("js_return")
-            .cloned()
-            .unwrap_or(Value::Null);
         let installed_version = status
             .get("extensionVersion")
             .and_then(Value::as_str)
@@ -1351,14 +1390,22 @@ async fn open_tab(State(state): State<AppState>, Json(req): Json<OpenRequest>) -
         "window": req.window,
         "allowFocus": req.allow_focus,
         "groupTitle": group_title,
-    })
-    .to_string();
-    // 打开动作可能异步产生新标签页，给扩展一个收敛窗口；其它脚本不需要。
-    let value = match execute_page_js(&state, &payload, selector, true, PROBE_TIMEOUT, 200).await {
+    });
+    let value = match target.send(&state, payload, PROBE_TIMEOUT).await {
         Ok(value) => value,
         Err(err) => return Json(json!({ "ok": false, "error": err.to_string() })),
     };
-    let result = normalize_open_result(&state, value.clone()).await;
+    let result = normalize_open_result(
+        &state,
+        json!({
+            "js_return":value,
+            "browser_id":target.extension.browser_id,
+            "profile_id":target.extension.profile_id,
+            "session_key":target.executor.as_ref().map(|(key,_)| key),
+            "tab_id":target.executor.as_ref().map(|(_,tab)| tab),
+        }),
+    )
+    .await;
     let opened_tab_id = result
         .get("opened_tab_id")
         .and_then(Value::as_str)
@@ -1487,7 +1534,12 @@ async fn normalize_open_result(state: &AppState, value: Value) -> Value {
     let opened_session_key = if let Some(tab_id) = opened_tab_id.as_deref() {
         match executor_session_key.as_deref() {
             Some(executor_key) => derive_session_key(executor_key, tab_id),
-            None => find_unique_session_key_by_tab_id(state, tab_id).await,
+            None => match (value["browser_id"].as_str(), value["profile_id"].as_str()) {
+                (Some(browser), Some(profile)) => {
+                    Some(crate::protocol::make_session_key(browser, profile, tab_id))
+                }
+                _ => find_unique_session_key_by_tab_id(state, tab_id).await,
+            },
         }
     } else {
         None
@@ -1687,80 +1739,43 @@ fn normalize_profile_label(label: Option<String>) -> Result<Option<String>> {
 
 async fn update_profile_label(state: &AppState, req: ProfileLabelRequest) -> Result<Value> {
     let label = normalize_profile_label(req.label)?;
-    let session_key = select_tab(
+    let target = extension::select(
         state,
         SessionSelector::new(req.switch_tab_id, req.browser, req.profile),
     )
     .await?;
-    let (profile_id, browser_id, tab_id, sender) = {
+    let ext = &target.extension;
+    let (browser_id, profile_id) = (&ext.browser_id, &ext.profile_id);
+    if let Some(label) = label.as_deref() {
         let driver = state.driver.lock().await;
-        let session = driver
-            .sessions
-            .get(&session_key)
-            .filter(|s| s.is_active())
-            .ok_or_else(|| anyhow!("会话ID {session_key} 未连接"))?;
-        if let Some(label) = label.as_deref() {
-            let duplicate = driver.sessions.values().find(|s| {
-                s.is_active()
-                    && s.profile_id != session.profile_id
-                    && s.profile_label.as_deref() == Some(label)
-            });
-            if let Some(duplicate) = duplicate {
-                return Err(anyhow!(
-                    "profile label {label:?} 已被 profile {} 使用",
-                    duplicate.profile_id
-                ));
-            }
+        if let Some(duplicate) = driver
+            .extensions
+            .values()
+            .find(|e| &e.profile_id != profile_id && e.profile_label.as_deref() == Some(label))
+        {
+            return Err(anyhow!(
+                "profile label {label:?} 已被 profile {} 使用",
+                duplicate.profile_id
+            ));
         }
-        (
-            session.profile_id.clone(),
-            session.browser_id.clone(),
-            session.tab_id.clone(),
-            session.sender.clone(),
+    }
+    target
+        .send(
+            state,
+            json!({"cmd":"setProfileLabel","label":label}),
+            Duration::from_secs(10),
         )
-    };
-
-    let physical_tab_id = parse_tab_id(&tab_id)?;
-    let exec_id = Uuid::new_v4().to_string();
-    let payload = json!({
-        "id": exec_id,
-        "code": json!({ "cmd": "setProfileLabel", "label": label }).to_string(),
-        "tabId": physical_tab_id,
-    })
-    .to_string();
-    let (tx, rx) = oneshot::channel();
-    {
-        let mut driver = state.driver.lock().await;
-        driver.pending.insert(
-            exec_id.clone(),
-            crate::protocol::PendingExec {
-                delivered_at: None,
-                tx,
-            },
-        );
-        driver
-            .active_exec_sessions
-            .insert(exec_id.clone(), session_key.clone());
-    }
-    sender
-        .send(payload)
-        .map_err(|_| anyhow!("浏览器扩展连接已断开"))?;
-    match tokio::time::timeout(Duration::from_secs(10), rx).await {
-        Ok(Ok(Ok(_))) => {}
-        Ok(Ok(Err(err))) => return Err(err),
-        Ok(Err(_)) => return Err(anyhow!("执行结果通道已关闭")),
-        Err(_) => {
-            let mut driver = state.driver.lock().await;
-            driver.acked.remove(&exec_id);
-            driver.pending.remove(&exec_id);
-            driver.active_exec_sessions.remove(&exec_id);
-            return Err(anyhow!("设置 profile label 超时"));
-        }
-    }
-
+        .await?;
     let mut driver = state.driver.lock().await;
+    if let Some(current) = driver
+        .extensions
+        .values_mut()
+        .find(|e| e.conn_id == ext.conn_id)
+    {
+        current.profile_label = label.clone();
+    }
     for session in driver.sessions.values_mut() {
-        if session.profile_id == profile_id && session.browser_id == browser_id {
+        if session.conn_id == ext.conn_id {
             session.profile_label = label.clone();
             session.info.profile_label = label.clone();
         }
@@ -1829,25 +1844,19 @@ async fn active_tabs_filtered(
 
 async fn extension_profile_capabilities(state: &AppState) -> Vec<Value> {
     let driver = state.driver.lock().await;
-    let mut profiles: HashMap<(String, String), Value> = HashMap::new();
-    for session in driver
-        .sessions
+    let mut values: Vec<Value> = driver
+        .extensions
         .values()
-        .filter(|session| session.is_active())
-    {
-        profiles
-            .entry((session.browser_id.clone(), session.profile_id.clone()))
-            .or_insert_with(|| {
-                json!({
-                    "browser_id": session.browser_id,
-                    "profile_id": session.profile_id,
-                    "profile_label": session.profile_label,
-                    "extension_version": session.extension_version,
-                    "file_scheme_access": session.file_scheme_access,
-                })
-            });
-    }
-    let mut values: Vec<Value> = profiles.into_values().collect();
+        .map(|session| {
+            json!({
+                "browser_id": session.browser_id,
+                "profile_id": session.profile_id,
+                "profile_label": session.profile_label,
+                "extension_version": session.extension_version,
+                "file_scheme_access": session.file_scheme_access,
+            })
+        })
+        .collect();
     values.sort_by(|a, b| {
         a.get("profile_id")
             .and_then(Value::as_str)
@@ -1858,11 +1867,7 @@ async fn extension_profile_capabilities(state: &AppState) -> Vec<Value> {
 }
 
 async fn has_extension_connection(state: &AppState) -> bool {
-    let driver = state.driver.lock().await;
-    driver
-        .sessions
-        .values()
-        .any(|session| session.info.tab_type == "ext_ws" && session.is_active())
+    !state.driver.lock().await.extensions.is_empty()
 }
 
 async fn wait_for_sessions(state: &AppState, timeout: Duration) -> bool {
@@ -2091,14 +2096,18 @@ async fn execute_raw_js_with_session(
     grace_ms: u64,
 ) -> Result<ExecWithSession> {
     let session_key = resolve_session_key(state, requested_session_key).await?;
-    let (tab_id, sender) = {
+    let (tab_id, sender, conn_id) = {
         let driver = state.driver.lock().await;
         let session = driver
             .sessions
             .get(&session_key)
             .filter(|session| session.is_active())
             .ok_or_else(|| anyhow!("会话ID {session_key} 未连接"))?;
-        (session.tab_id.clone(), session.sender.clone())
+        (
+            session.tab_id.clone(),
+            session.sender.clone(),
+            session.conn_id,
+        )
     };
     let exec_id = Uuid::new_v4().to_string();
     let physical_tab_id: i64 = tab_id
@@ -2119,6 +2128,7 @@ async fn execute_raw_js_with_session(
         driver.pending.insert(
             exec_id.clone(),
             crate::protocol::PendingExec {
+                conn_id,
                 delivered_at: None,
                 tx,
             },
@@ -4995,6 +5005,142 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn empty_profiles_are_scoped_and_labelable() {
+        let state = test_state();
+        let mut other = register_empty(&state, "other", 1).await;
+        let mut selected = register_empty(&state, "selected", 2).await;
+        assert!(extension::select(&state, SessionSelector::default())
+            .await
+            .is_err());
+        let req = serde_json::from_value(json!({"profile":"selected","label":"work"})).unwrap();
+        let set = update_profile_label(&state, req);
+        let reply = async {
+            let msg: Value = serde_json::from_str(&selected.recv().await.unwrap()).unwrap();
+            assert!(msg.get("tabId").is_none());
+            assert_eq!(
+                serde_json::from_str::<Value>(msg["code"].as_str().unwrap()).unwrap(),
+                json!({"cmd":"setProfileLabel","label":"work"})
+            );
+            let (tx, _) = mpsc::unbounded_channel();
+            handle_ws_message(
+                WsIncoming::Result {
+                    id: msg["id"].as_str().unwrap().into(),
+                    result: json!({}),
+                    new_tabs: None,
+                },
+                &state,
+                tx,
+                &mut vec![],
+                2,
+            )
+            .await;
+        };
+        let (result, _) =
+            tokio::time::timeout(Duration::from_secs(1), async { tokio::join!(set, reply) })
+                .await
+                .unwrap();
+        assert_eq!(result.unwrap()["profile_id"], "selected");
+        let lookup = lookup_profile(State(state.clone()), AxumPath("work".into()))
+            .await
+            .0;
+        assert_eq!(lookup["result"]["tabs_count"], 0);
+        assert_eq!(lookup["result"]["profile_id"], "selected");
+        let duplicate = serde_json::from_value(json!({"profile":"other","label":"work"})).unwrap();
+        assert!(update_profile_label(&state, duplicate).await.is_err());
+        assert!(other.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn last_tab_closed_keeps_connection_and_rejects_stale_updates() {
+        let state = test_state();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        for (id, tabs) in [
+            (2, json!([{"id":1}])),
+            (2, json!([])),
+            (1, json!([{"id":2}])),
+        ] {
+            handle_ws_message(
+                serde_json::from_value(json!({
+                    "type":"tabs_update","browser_id":"b","profile_id":"p","tabs":tabs
+                }))
+                .unwrap(),
+                &state,
+                tx.clone(),
+                &mut vec![],
+                id,
+            )
+            .await;
+        }
+        let status = health(State(state.clone())).await.0;
+        assert_eq!(status["connection"]["extension_connected"], true);
+        assert_eq!(status["connection"]["active_tabs"], 0);
+        assert_eq!(status["ready"], false);
+        let lookup = lookup_browser(State(state), AxumPath("b".into())).await.0;
+        assert_eq!(lookup["result"]["tabs"], json!([]));
+    }
+    async fn register_empty(
+        state: &AppState,
+        profile: &str,
+        id: u64,
+    ) -> mpsc::UnboundedReceiver<String> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        handle_ws_message(
+            serde_json::from_value(json!({
+                "type":"ext_ready","browser_id":"b","profile_id":profile,
+                "extension_version":"2.4","tabs":[]
+            }))
+            .unwrap(),
+            state,
+            tx,
+            &mut vec![],
+            id,
+        )
+        .await;
+        rx
+    }
+
+    #[tokio::test]
+    async fn empty_extension_is_connected_and_can_open() {
+        let state = test_state();
+        let mut rx = register_empty(&state, "p", 1).await;
+        assert!(has_extension_connection(&state).await);
+        assert!(active_tabs(&state, false).await.is_empty());
+        let tree = tabtree(State(state.clone()), Query(TabtreeQuery::default()))
+            .await
+            .0;
+        assert_eq!(tree["result"]["profiles_count"], 1);
+        assert_eq!(tree["result"]["tabs_count"], 0);
+        let req = serde_json::from_value(json!({"target":"https://example.org"})).unwrap();
+        let open = open_tab(State(state.clone()), Json(req));
+        let reply = async {
+            let msg: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+            assert!(msg.get("tabId").is_none());
+            assert_eq!(
+                serde_json::from_str::<Value>(msg["code"].as_str().unwrap()).unwrap()["cmd"],
+                "openTab"
+            );
+            let (tx, _) = mpsc::unbounded_channel();
+            handle_ws_message(
+                WsIncoming::Result {
+                    id: msg["id"].as_str().unwrap().into(),
+                    result: json!({"id":42}),
+                    new_tabs: None,
+                },
+                &state,
+                tx,
+                &mut vec![],
+                1,
+            )
+            .await;
+        };
+        let (Json(result), _) =
+            tokio::time::timeout(Duration::from_secs(1), async { tokio::join!(open, reply) })
+                .await
+                .unwrap();
+        assert_eq!(result["result"]["opened_session_key"], "b:p:42");
+        assert!(result["result"]["metadata"]["executor"]["tab_id"].is_null());
+    }
     fn insert_test_session(
         driver: &mut DriverState,
         browser_id: &str,
@@ -5011,8 +5157,6 @@ mod tests {
                 browser_id: browser_id.to_string(),
                 profile_id: profile_id.to_string(),
                 profile_label: None,
-                extension_version: Some("2.1".to_string()),
-                file_scheme_access: Some(true),
                 info: TabInfo {
                     id: tab_id.to_string(),
                     tab_id: tab_id.to_string(),
@@ -5364,6 +5508,7 @@ mod tests {
             driver.pending.insert(
                 "exec-1".to_string(),
                 crate::protocol::PendingExec {
+                    conn_id: 1,
                     delivered_at: None,
                     tx,
                 },

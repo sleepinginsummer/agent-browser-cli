@@ -38,8 +38,6 @@ pub struct Session {
     pub browser_id: String,
     pub profile_id: String,
     pub profile_label: Option<String>,
-    pub extension_version: Option<String>,
-    pub file_scheme_access: Option<bool>,
     pub info: TabInfo,
     pub sender: mpsc::UnboundedSender<String>,
     /// 注册该会话的 WebSocket 连接序号。旧连接断开时只清理自己注册的会话，
@@ -130,14 +128,27 @@ pub struct SnapshotCache {
     pub baseline: crate::server::delta::Baseline,
 }
 
+/// 即使扩展只能看到 Chrome 内部页，后台连接仍可接收命令。
+#[derive(Debug, Clone)]
+pub struct Extension {
+    pub browser_id: String,
+    pub profile_id: String,
+    pub profile_label: Option<String>,
+    pub extension_version: Option<String>,
+    pub file_scheme_access: Option<bool>,
+    pub sender: mpsc::UnboundedSender<String>,
+    pub conn_id: u64,
+}
 #[derive(Debug)]
 pub struct PendingExec {
+    pub conn_id: u64,
     pub delivered_at: Option<Instant>,
     pub tx: oneshot::Sender<anyhow::Result<ExecResult>>,
 }
 
 #[derive(Default)]
 pub struct DriverState {
+    pub extensions: HashMap<(String, String), Extension>,
     pub sessions: HashMap<String, Session>,
     pub snapshots: HashMap<String, SnapshotCache>,
     pub pending: HashMap<String, PendingExec>,
