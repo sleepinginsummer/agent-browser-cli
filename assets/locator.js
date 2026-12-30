@@ -147,6 +147,15 @@
     }
     return found;
   }
+  function describeBlocker(el) {
+    if (!el) return 'outside viewport';
+    const tag = (el.tagName || 'node').toLowerCase();
+    const id = el.id ? `#${el.id}` : '';
+    const cls = typeof el.className === 'string'
+      ? el.className.trim().split(/\s+/).filter(Boolean).slice(0, 2).map(c => `.${c}`).join('')
+      : '';
+    return `obscured by <${tag}${id}${cls}>`;
+  }
   // Check the point in each shadow tree and in every embedding document.
   function geometry(el) {
     const rects = [];
@@ -161,14 +170,19 @@
         x = b.left + (n.clientLeft + x) * b.width / n.offsetWidth;
         y = b.top + (n.clientTop + y) * b.height / n.offsetHeight;
       }
+      if (x < 0 || y < 0 || x > w.innerWidth || y > w.innerHeight) {
+        return { ok: false, reason: 'outside viewport' };
+      }
       for (let target = n; target; target = target.getRootNode().host) {
         const hit = target.getRootNode().elementFromPoint(x, y);
-        if (!hit || !ancestor(hit, e => e === target)) return null;
+        if (!hit || !ancestor(hit, e => e === target)) {
+          return { ok: false, reason: describeBlocker(hit) };
+        }
       }
     }
-    return rects.join(',');
+    return { ok: true, key: rects.join(',') };
   }
-  function apply(el) {
+  async function apply(el) {
     const tag = el.tagName;
     if (o.action === 'text') return el.innerText ?? el.textContent;
     if (o.action === 'click') {
@@ -180,7 +194,7 @@
     const w = el.ownerDocument.defaultView, editable = el.isContentEditable;
     if (!editable && !el.matches('textarea,input:not([type=checkbox],[type=radio],[type=file],[type=button],[type=submit],[type=reset],[type=image],[type=hidden])')) throw Error('fill target is not editable');
     el.focus();
-    if (!el.isConnected || (o.ensure && (disabled(el) || el.readOnly || !visible(el) || !geometry(el)))) throw Error('fill target changed during focus');
+    if (!el.isConnected || (o.ensure && (disabled(el) || el.readOnly || !visible(el) || !geometry(el).ok))) throw Error('fill target changed during focus');
     const key = editable ? 'textContent' : 'value';
     const next = (o.append ? el[key] : '') + o.value;
     if (editable) el.textContent = next;
@@ -189,7 +203,12 @@
       Object.getOwnPropertyDescriptor(proto.prototype,'value').set.call(el,next);
     }
     for (const event of ['input','change']) el.dispatchEvent(new w.Event(event,{bubbles:true,composed:true}));
-    if (o.ensure && el[key] !== next) throw Error('fill value was not retained');
+    if (o.ensure) {
+      if (el[key] !== next) throw Error('VALUE_REVERTED: fill value was not retained');
+      // 等待一轮宏任务与一帧渲染，捕获 React/Vue 受控组件异步把值弹回旧值的情况。
+      await new Promise(resolve => setTimeout(() => (w.requestAnimationFrame ? w.requestAnimationFrame(() => resolve()) : resolve()), 0));
+      if (el.isConnected && el[key] !== next) throw Error('VALUE_REVERTED: fill value was reverted after frame');
+    }
     return {success:true, tag, mode:editable ? 'contenteditable' : 'value', value_length:o.value.length};
   }
   async function run() {
@@ -201,7 +220,7 @@
       const el = nodes[0];
       if (!o.ensure) {
         if (!el) throw Error('locator matched 0 elements, expected 1');
-        return apply(el);
+        return await apply(el);
       }
       let rect;
       if (!el) reason = 'not found or hidden';
@@ -210,10 +229,13 @@
       else if (ancestor(el, n => n.ownerDocument.defaultView.getComputedStyle(n).opacity === '0')) reason = 'transparent';
       else {
         if (previous !== el || !last) el.scrollIntoView({block:'center',inline:'center',behavior:'instant'});
-        rect = geometry(el);
-        if (!rect) reason = 'obscured or outside viewport';
-        else if (previous !== el || rect !== last) reason = 'unstable';
-        else if (performance.now() <= deadline) return apply(el);
+        const geo = geometry(el);
+        if (!geo.ok) reason = geo.reason;
+        else {
+          rect = geo.key;
+          if (previous !== el || rect !== last) reason = 'unstable';
+          else if (performance.now() <= deadline) return await apply(el);
+        }
       }
       previous = el;
       last = rect;

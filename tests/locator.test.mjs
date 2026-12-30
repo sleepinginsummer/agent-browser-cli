@@ -165,9 +165,19 @@ test('strict locators, nested frames, shadow roots, CDP refs and actionability',
     window.cover = document.body.appendChild(document.createElement('div'));
     cover.style = 'position:fixed;inset:0;z-index:99'; void 0`);
   await assert.rejects(guarded({expectedRow: guards[1], refId: '@e2', waitMs: 90}, 'btn6'),
-    /obscured or outside viewport/);
+    /obscured by <div>/);
   assert.equal(await clicks(), 1);
   await evaluate('cover.remove()');
+
+  // 受控输入框在下一帧被脚本重置回旧值时，fill --ensure 应报 VALUE_REVERTED。
+  await evaluate(`const controlled = document.createElement('input');
+    controlled.id = 'controlled-box'; controlled.value = 'old';
+    controlled.addEventListener('input', () => { setTimeout(() => { controlled.value = 'old'; }, 0); });
+    document.body.appendChild(controlled); void 0`);
+  await assert.rejects(
+    evaluate(`${locator}(${JSON.stringify({action:'fill', css:'#controlled-box', value:'new', ensure:true, waitMs:300, intervalMs:25})}).run()`),
+    /VALUE_REVERTED/
+  );
   await evaluate(`const reused = btn5.closest('article'); reused.dataset.orderId = '9';
     reused.firstChild.textContent = '订单 9 金额 90 元 '; void 0`);
 

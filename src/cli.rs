@@ -166,6 +166,9 @@ struct ClickArgs {
     /// 匹配新请求的 URL 子串，或用 "POST /api/save" 限定方法及精确路径
     #[arg(long)]
     wait_response: Option<String>,
+    /// 配合 --wait-response，按请求体/查询子串或 JSON 字段子集关联同路径并发请求
+    #[arg(long)]
+    match_request: Option<String>,
     /// 点击后核对页面包含指定文本
     #[arg(long)]
     expect_text: Option<String>,
@@ -200,6 +203,9 @@ struct WaitArgs {
     /// 新响应的 URL 子串
     #[arg(long, alias = "wait-response")]
     response: Option<String>,
+    /// 条件成立后要求页面连续静默的毫秒数（1–60000，仅配合 --selector / --text，用于骨架屏防抖）
+    #[arg(long, value_parser=clap::value_parser!(u64).range(1..=60000), conflicts_with_all=["frame","change","url","js","response"])]
+    stable_ms: Option<u64>,
     #[arg(long)]
     tab: Option<String>,
     #[arg(long)]
@@ -289,8 +295,11 @@ struct SnapshotArgs {
     #[arg(long)]
     fresh: bool,
     /// 静态页完整 AX 的最长复用时间（毫秒，默认 2000，上限 30000）
-    #[arg(long, value_parser=clap::value_parser!(u32).range(1..=30000),conflicts_with_all=["frame","details","fresh","viewport","controls","max_chars"])]
+    #[arg(long, value_parser=clap::value_parser!(u32).range(1..=30000),conflicts_with_all=["frame","details","fresh","viewport","controls","max_chars","depth"])]
     ax_cache_ms: Option<u32>,
+    /// 浅层 AX 树最大深度（例如 3，大幅降低长页无障碍树耗时）
+    #[arg(long, value_parser=clap::value_parser!(u32).range(1..=64), conflicts_with_all=["frame","details","viewport","controls","max_chars","diff"])]
+    depth: Option<u32>,
     /// 仅输出同一范围中增删或属性变化的控件，首次返回基线
     #[arg(long, conflicts_with = "max_chars")]
     diff: bool,
@@ -769,6 +778,7 @@ pub fn run() -> Result<()> {
                 url: args.url,
                 js: args.js,
                 response: args.response,
+                stable_ms: args.stable_ms,
                 timeout: Some(args.timeout),
                 interval: args.interval,
             };
@@ -929,6 +939,7 @@ pub fn run() -> Result<()> {
                         "diff": args.diff,
                         "fresh": args.fresh,
                         "ax_cache_ms": args.ax_cache_ms,
+                        "depth": args.depth,
                         "frame": args.frame,
                         "timeout": args.timeout,
                     }),
@@ -950,11 +961,20 @@ pub fn run() -> Result<()> {
                 locator,
                 target_args,
                 wait_response,
+                match_request,
                 expect_text,
                 expect_json,
                 wait_url,
                 wait_new_tab,
             } = args;
+            let match_request = match_request.as_deref().map(parse_match_request).transpose()?;
+            if match_request.is_some()
+                && wait_response
+                    .as_deref()
+                    .is_none_or(|value| value.trim().is_empty())
+            {
+                return Err(anyhow!("--match-request 需要与 --wait-response 一起使用"));
+            }
             let expect_json = expect_json.as_deref().map(parse_expect_json).transpose()?;
             if expect_json.is_some()
                 && wait_response
@@ -975,6 +995,7 @@ pub fn run() -> Result<()> {
                 target_args,
                 server::ClickChecks {
                     wait_response,
+                    match_request,
                     expect_text,
                     expect_json,
                     wait_url,
@@ -1956,6 +1977,33 @@ fn run_profile_label_command(args: ProfileLabelCommand) -> Result<()> {
     Ok(())
 }
 
+fn parse_match_request(raw: &str) -> Result<Value> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("--match-request 不能为空"));
+    }
+    if trimmed.starts_with('{') {
+        let value: Value = serde_json::from_str(trimmed)
+            .map_err(|err| anyhow!("--match-request JSON 语法无效: {err}"))?;
+        if !value.is_object() {
+            return Err(anyhow!("--match-request JSON 必须是对象"));
+        }
+        let size = serde_json::to_vec(&value)?.len();
+        if size > MAX_EXPECT_JSON_BYTES {
+            return Err(anyhow!(
+                "--match-request 超过最大长度限制（{MAX_EXPECT_JSON_BYTES} 字节）"
+            ));
+        }
+        return Ok(value);
+    }
+    if raw.len() > MAX_EXPECT_JSON_BYTES {
+        return Err(anyhow!(
+            "--match-request 超过最大长度限制（{MAX_EXPECT_JSON_BYTES} 字节）"
+        ));
+    }
+    Ok(Value::String(raw.to_owned()))
+}
+
 fn parse_expect_json(raw: &str) -> Result<Value> {
     let value: Value =
         serde_json::from_str(raw).map_err(|err| anyhow!("--expect-json 不是合法 JSON: {err}"))?;
@@ -1981,6 +2029,7 @@ fn run_target_command(
     let verify = checks.has_checks();
     let server::ClickChecks {
         wait_response,
+        match_request,
         expect_text,
         expect_json,
         wait_url,
@@ -1997,6 +2046,7 @@ fn run_target_command(
             &locator,
             json!({
                 "wait_response": wait_response,
+                "match_request": match_request,
                 "expect_text": expect_text,
                 "expect_json": expect_json,
                 "wait_url": wait_url,

@@ -489,7 +489,8 @@ async function readAXTree(session, msg) {
     return Array.isArray(result?.nodes) ? compactAXTree(result.nodes) : result;
   }
   const ttl = Number.isInteger(msg.axMaxAge) ? Math.max(1, Math.min(30000, msg.axMaxAge)) : 2000;
-  const before = await readAXRevision(tabId, ttl);
+  // 强制重采直接跳过前置版本读取，减少一次页面脚本往返。
+  const before = msg.fresh ? null : await readAXRevision(tabId, ttl);
   const cached = session.axCache;
   if (before && !msg.fresh && cached?.stamp === before && performance.now() - cached.at < ttl) {
     // 只有 daemon 持有的版本也一致，才能省略树。旧客户端仍收到完整数据。
@@ -786,7 +787,9 @@ function releaseResponseWait(session, id, error) {
   session.responseWaiters.delete(id);
   if (!entry.done) {
     entry.done = true;
-    entry.outcome = { ok: false, error };
+    entry.outcome = entry.lastError
+      ? { ok: false, error: entry.lastError, ...(entry.lastResponse ? { response: entry.lastResponse } : {}) }
+      : { ok: false, error };
     const waiters = entry.waiters || [];
     entry.waiters = [];
     for (const resolve of waiters) resolve(entry.outcome);
@@ -797,56 +800,124 @@ function releaseResponseWait(session, id, error) {
   }
 }
 
-function completeJsonResponseWait(session, entry, requestId, encodedDataLength) {
-  const response = entry.candidate?.response || { requestId };
-  const contentLength = responseHeaderLength(entry.candidate?.headers);
-  const fail = (message) => {
-    resolveResponseWait(session, entry, { ok: false, error: `expect-json: ${message}`, response });
-  };
-  if (contentLength !== null && contentLength > MAX_RESPONSE_BODY_BYTES) {
-    fail(`response body exceeds ${MAX_RESPONSE_BODY_BYTES} bytes`);
+function validateMatchRequest(value) {
+  if (typeof value === 'string') {
+    if (!value.trim()) throw new Error('match-request must not be empty');
+    if (utf8ByteLength(value) > MAX_EXPECT_JSON_BYTES) {
+      throw new Error(`match-request exceeds ${MAX_EXPECT_JSON_BYTES} bytes`);
+    }
     return;
   }
-  if (typeof encodedDataLength === 'number' && Number.isFinite(encodedDataLength) && encodedDataLength > MAX_RESPONSE_BODY_BYTES) {
-    fail(`response body exceeds ${MAX_RESPONSE_BODY_BYTES} bytes`);
-    return;
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error('match-request must be a non-empty string or JSON object');
   }
+  if (utf8ByteLength(JSON.stringify(value)) > MAX_EXPECT_JSON_BYTES) {
+    throw new Error(`match-request exceeds ${MAX_EXPECT_JSON_BYTES} bytes`);
+  }
+}
+
+function requestMatchesWait(entry, request) {
+  const expected = entry.matchRequest;
+  if (expected == null) return true;
+  const postData = typeof request?.postData === 'string' ? request.postData : '';
+  const url = typeof request?.url === 'string' ? request.url : '';
+  if (typeof expected === 'string') {
+    return postData.includes(expected) || url.includes(expected);
+  }
+  if (!postData) return false;
+  try {
+    const parsed = JSON.parse(postData);
+    return expectJsonFieldDifference(parsed, expected) === null;
+  } catch (_) {
+    return false;
+  }
+}
+
+function hasOtherInflight(entry, currentId) {
+  if (entry.candidates?.length > 0) return true;
+  if (entry.pendingResponses) {
+    for (const id of entry.pendingResponses.keys()) {
+      if (id !== currentId) return true;
+    }
+  }
+  if (entry.fresh && entry.started) {
+    for (const id of entry.started.keys()) {
+      if (id !== currentId) return true;
+    }
+  }
+  return false;
+}
+
+function drainJsonResponseCandidates(session, entry) {
+  if (entry.done || entry.checking || !entry.candidates?.length) return;
+  entry.checking = true;
   (async () => {
     try {
-      if (!session.attached) throw new Error('debugger detached');
-      const body = await chrome.debugger.sendCommand({ tabId: session.tabId }, 'Network.getResponseBody', { requestId });
-      if (session.responseWaiters?.get(entry.id) !== entry || entry.done) return;
-      let text;
-      if (body?.base64Encoded) {
-        const bytes = decodeBase64Bytes(body.body);
-        if (bytes.length > MAX_RESPONSE_BODY_BYTES) {
-          fail(`response body exceeds ${MAX_RESPONSE_BODY_BYTES} bytes`);
-          return;
+      while (!entry.done && entry.candidates.length) {
+        if (session.responseWaiters?.get(entry.id) !== entry) return;
+        const item = entry.candidates.shift();
+        const { requestId, response, headers, encodedDataLength } = item;
+        entry.started?.delete(requestId);
+        const failOrContinue = (message) => {
+          const fullError = `expect-json: ${message}`;
+          if (hasOtherInflight(entry, requestId)) {
+            entry.lastError = fullError;
+            entry.lastResponse = response;
+            return false;
+          }
+          resolveResponseWait(session, entry, { ok: false, error: fullError, response });
+          return true;
+        };
+        const contentLength = responseHeaderLength(headers);
+        if (contentLength !== null && contentLength > MAX_RESPONSE_BODY_BYTES) {
+          if (failOrContinue(`response body exceeds ${MAX_RESPONSE_BODY_BYTES} bytes`)) return;
+          continue;
         }
-        text = utf8Decode(bytes);
-      } else {
-        text = String(body?.body ?? '');
-        if (utf8ByteLength(text) > MAX_RESPONSE_BODY_BYTES) {
-          fail(`response body exceeds ${MAX_RESPONSE_BODY_BYTES} bytes`);
+        if (typeof encodedDataLength === 'number' && Number.isFinite(encodedDataLength) && encodedDataLength > MAX_RESPONSE_BODY_BYTES) {
+          if (failOrContinue(`response body exceeds ${MAX_RESPONSE_BODY_BYTES} bytes`)) return;
+          continue;
+        }
+        try {
+          if (!session.attached) throw new Error('debugger detached');
+          const body = await chrome.debugger.sendCommand({ tabId: session.tabId }, 'Network.getResponseBody', { requestId });
+          if (session.responseWaiters?.get(entry.id) !== entry || entry.done) return;
+          let text;
+          if (body?.base64Encoded) {
+            const bytes = decodeBase64Bytes(body.body);
+            if (bytes.length > MAX_RESPONSE_BODY_BYTES) {
+              if (failOrContinue(`response body exceeds ${MAX_RESPONSE_BODY_BYTES} bytes`)) return;
+              continue;
+            }
+            text = utf8Decode(bytes);
+          } else {
+            text = String(body?.body ?? '');
+            if (utf8ByteLength(text) > MAX_RESPONSE_BODY_BYTES) {
+              if (failOrContinue(`response body exceeds ${MAX_RESPONSE_BODY_BYTES} bytes`)) return;
+              continue;
+            }
+          }
+          let parsed;
+          try {
+            parsed = JSON.parse(text);
+          } catch (_) {
+            if (failOrContinue('response body is not valid JSON')) return;
+            continue;
+          }
+          const difference = expectJsonFieldDifference(parsed, entry.expectJson);
+          if (difference) {
+            if (failOrContinue(difference)) return;
+            continue;
+          }
+          resolveResponseWait(session, entry, { ok: true, response });
           return;
+        } catch (error) {
+          if (session.responseWaiters?.get(entry.id) !== entry || entry.done) return;
+          if (failOrContinue(`could not read response body: ${error?.message || error}`)) return;
         }
       }
-      let parsed;
-      try {
-        parsed = JSON.parse(text);
-      } catch (_) {
-        fail('response body is not valid JSON');
-        return;
-      }
-      const difference = expectJsonFieldDifference(parsed, entry.expectJson);
-      if (difference) {
-        fail(difference);
-        return;
-      }
-      resolveResponseWait(session, entry, { ok: true, response });
-    } catch (error) {
-      if (session.responseWaiters?.get(entry.id) !== entry || entry.done) return;
-      fail(`could not read response body: ${error?.message || error}`);
+    } finally {
+      entry.checking = false;
+      if (!entry.done && entry.candidates?.length) drainJsonResponseCandidates(session, entry);
     }
   })();
 }
@@ -862,6 +933,8 @@ async function handleNetworkWait(msg, sender) {
       if (!msg.url || typeof msg.url !== 'string' || entries.has(id)) throw new Error('invalid network wait');
       const expectJson = msg.expectJson ?? null;
       if (expectJson !== null) validateExpectJson(expectJson);
+      const matchRequest = msg.matchRequest ?? null;
+      if (matchRequest !== null) validateMatchRequest(matchRequest);
       // Share attach across concurrent waiters for this tab.
       session.networkReady ??= (async () => {
         await ensureDebugAttached(session);
@@ -884,12 +957,16 @@ async function handleNetworkWait(msg, sender) {
       const deadline = now + (Number.isFinite(ttl) && ttl > 0 ? ttl : 0);
       const timer = setTimeout(() => releaseResponseWait(session, id, 'response timeout'), Math.max(1, deadline - now));
       entries.set(id, {
-        id, url, expectJson, exactPath, method: strict ? strict[1] : null,
+        id, url, expectJson, matchRequest, exactPath, method: strict ? strict[1] : null,
         fresh,
         activatedAt: fresh ? now / 1000 : null,
         started: new Map(),
+        pendingResponses: new Map(),
+        candidates: [],
+        checking: false,
+        lastError: null,
+        lastResponse: null,
         timer, done: false, outcome: null, waiters: [],
-        candidate: null, finalizing: false,
       });
       return { ok: true, armed: id };
     }
@@ -1247,10 +1324,11 @@ function onDebuggerEvent(source, method, params) {
     const requestUrl = typeof params.request?.url === 'string' ? params.request.url : '';
     const wallTime = typeof params.wallTime === 'number' && Number.isFinite(params.wallTime) ? params.wallTime : null;
     for (const entry of session.responseWaiters.values()) {
-      if (entry.done || !entry.fresh || entry.activatedAt == null || !requestId) continue;
-      if (wallTime !== null && wallTime < entry.activatedAt) continue;
+      if (entry.done || (!entry.fresh && entry.matchRequest == null) || !requestId) continue;
+      if (entry.fresh && (entry.activatedAt == null || (wallTime !== null && wallTime < entry.activatedAt))) continue;
       if (entry.method && params.request?.method !== entry.method) continue;
       if (!urlMatchesWait(entry, requestUrl)) continue;
+      if (entry.matchRequest != null && !requestMatchesWait(entry, params.request)) continue;
       if (entry.started.size < 2048) entry.started.set(requestId, { url: requestUrl, wallTime });
     }
   }
@@ -1259,15 +1337,21 @@ function onDebuggerEvent(source, method, params) {
     const { url, status, headers } = response;
     for (const entry of session.responseWaiters.values()) {
       if (entry.done || !urlMatchesWait(entry, url)) continue;
-      if (entry.fresh && (entry.activatedAt == null || !entry.started?.has(params.requestId))) continue;
+      if ((entry.fresh || entry.matchRequest != null) && !entry.started?.has(params.requestId)) continue;
       const metadata = { requestId: params.requestId, url, status, resourceType: params.type };
       if (entry.expectJson) {
-        if (entry.candidate) continue;
         const contentLength = responseHeaderLength(headers);
         if (contentLength !== null && contentLength > MAX_RESPONSE_BODY_BYTES) {
-          resolveResponseWait(session, entry, { ok: false, error: `expect-json: response body exceeds ${MAX_RESPONSE_BODY_BYTES} bytes`, response: metadata });
+          entry.started?.delete(params.requestId);
+          const errMsg = `expect-json: response body exceeds ${MAX_RESPONSE_BODY_BYTES} bytes`;
+          if (hasOtherInflight(entry, params.requestId)) {
+            entry.lastError = errMsg;
+            entry.lastResponse = metadata;
+          } else {
+            resolveResponseWait(session, entry, { ok: false, error: errMsg, response: metadata });
+          }
         } else {
-          entry.candidate = { requestId: params.requestId, response: metadata, headers };
+          entry.pendingResponses.set(params.requestId, { requestId: params.requestId, response: metadata, headers });
         }
       } else {
         resolveResponseWait(session, entry, { ok: true, response: metadata });
@@ -1276,27 +1360,42 @@ function onDebuggerEvent(source, method, params) {
   }
   if (session.responseWaiters?.size && method === 'Network.loadingFinished') {
     for (const entry of session.responseWaiters.values()) {
-      if (!entry.expectJson || entry.done || entry.finalizing || !entry.candidate || entry.candidate.requestId !== params.requestId) continue;
-      if (entry.fresh && !entry.started?.has(params.requestId)) continue;
-      entry.finalizing = true;
-      completeJsonResponseWait(session, entry, params.requestId, params.encodedDataLength);
+      if (!entry.expectJson || entry.done) continue;
+      const pending = entry.pendingResponses?.get(params.requestId);
+      if (!pending) continue;
+      entry.pendingResponses.delete(params.requestId);
+      if ((entry.fresh || entry.matchRequest != null) && !entry.started?.has(params.requestId)) continue;
+      entry.candidates.push({ ...pending, encodedDataLength: params.encodedDataLength });
+      drainJsonResponseCandidates(session, entry);
     }
   }
   if (session.responseWaiters?.size && method === 'Network.loadingFailed') {
     for (const entry of session.responseWaiters.values()) {
-      if (!entry.expectJson || entry.done || !entry.candidate || entry.candidate.requestId !== params.requestId) continue;
-      resolveResponseWait(session, entry, { ok: false, error: `expect-json: response failed: ${params.errorText || 'network error'}`, response: entry.candidate.response });
-    }
-    for (const entry of session.responseWaiters.values()) {
-      if (!entry.fresh || entry.done || !entry.started?.has(params.requestId)) continue;
-      if (entry.candidate && entry.candidate.requestId === params.requestId) continue;
+      if (entry.done) continue;
+      const pending = entry.pendingResponses?.get(params.requestId);
+      if (pending) {
+        entry.pendingResponses.delete(params.requestId);
+        entry.started?.delete(params.requestId);
+        const errMsg = `expect-json: response failed: ${params.errorText || 'network error'}`;
+        if (hasOtherInflight(entry, params.requestId)) {
+          entry.lastError = errMsg;
+          entry.lastResponse = pending.response;
+        } else {
+          resolveResponseWait(session, entry, { ok: false, error: errMsg, response: pending.response });
+        }
+        continue;
+      }
+      if ((!entry.fresh && entry.matchRequest == null) || !entry.started?.has(params.requestId)) continue;
       const started = entry.started.get(params.requestId);
+      entry.started.delete(params.requestId);
       if (!started?.url || !urlMatchesWait(entry, started.url)) continue;
       const message = `response failed: ${params.errorText || 'network error'}`;
-      resolveResponseWait(session, entry, {
-        ok: false,
-        error: entry.expectJson ? `expect-json: ${message}` : message,
-      });
+      const errMsg = entry.expectJson ? `expect-json: ${message}` : message;
+      if (hasOtherInflight(entry, params.requestId)) {
+        entry.lastError = errMsg;
+      } else {
+        resolveResponseWait(session, entry, { ok: false, error: errMsg });
+      }
     }
   }
   // Temporary listeners must not populate the user's network recording.

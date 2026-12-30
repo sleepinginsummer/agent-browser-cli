@@ -358,6 +358,40 @@ mod tests {
             ErrorKind::DisplayVersion
         );
         assert!(parses(&["cli", "capabilities"]));
+        assert!(parses(&["cli", "snapshot", "--depth", "3", "--tab", "12"]));
+        assert!(parses(&["cli", "--depth", "3", "snapshot", "--tab", "12"]));
+        assert!(parses(&[
+            "cli",
+            "click",
+            "#save",
+            "--wait-response",
+            "POST /api/save",
+            "--match-request",
+            "{\"id\":211}",
+        ]));
+        assert!(parses(&[
+            "cli",
+            "wait",
+            "--selector",
+            "#table",
+            "--stable-ms",
+            "300",
+        ]));
+        assert!(!parses(&[
+            "cli",
+            "wait",
+            "--change",
+            "#table",
+            "--stable-ms",
+            "300",
+        ]));
+        assert!(!parses(&[
+            "cli",
+            "snapshot",
+            "--depth",
+            "3",
+            "--controls",
+        ]));
     }
 
     #[test]

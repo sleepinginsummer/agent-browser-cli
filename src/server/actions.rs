@@ -10,6 +10,7 @@ pub(super) const MAX_EXPECT_JSON_BYTES: usize = 64 * 1024;
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct ClickChecks {
     pub wait_response: Option<String>,
+    pub match_request: Option<Value>,
     pub expect_text: Option<String>,
     pub expect_json: Option<Value>,
     pub wait_url: Option<String>,
@@ -31,6 +32,33 @@ impl ClickChecks {
             if let Some(value) = value {
                 if value.trim().is_empty() {
                     return Err(anyhow!("click: {name} must not be empty"));
+                }
+            }
+        }
+        if let Some(matched) = &self.match_request {
+            if self.wait_response.is_none() {
+                return Err(anyhow!("click: match_request requires wait_response"));
+            }
+            match matched {
+                Value::String(s) if !s.trim().is_empty() => {
+                    if s.len() > MAX_EXPECT_JSON_BYTES {
+                        return Err(anyhow!(
+                            "click: match_request exceeds {MAX_EXPECT_JSON_BYTES} bytes"
+                        ));
+                    }
+                }
+                Value::Object(_) => {
+                    let size = serde_json::to_vec(matched)?.len();
+                    if size > MAX_EXPECT_JSON_BYTES {
+                        return Err(anyhow!(
+                            "click: match_request exceeds {MAX_EXPECT_JSON_BYTES} bytes"
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(anyhow!(
+                        "click: match_request must be a non-empty string or JSON object"
+                    ));
                 }
             }
         }
@@ -77,6 +105,7 @@ pub(crate) struct WaitCondition {
     pub js: Option<String>,
     #[serde(alias = "wait_response")]
     pub response: Option<String>,
+    pub stable_ms: Option<u64>,
     pub timeout: Option<f64>,
     #[serde(default = "default_wait_interval")]
     pub interval: f64,
@@ -155,6 +184,20 @@ impl WaitCondition {
         {
             return Err(anyhow!("wait requires a CSS selector"));
         }
+        if let Some(stable) = self.stable_ms {
+            if !(1..=60_000).contains(&stable) {
+                return Err(anyhow!("wait: stable_ms must be between 1 and 60000"));
+            }
+            if self.change.is_some()
+                || self.url.is_some()
+                || self.js.is_some()
+                || self.response.is_some()
+            {
+                return Err(anyhow!(
+                    "wait: stable_ms only supports selector and/or text conditions"
+                ));
+            }
+        }
         duration(self.interval)?;
         if let Some(t) = self.timeout {
             duration(t)?;
@@ -170,7 +213,7 @@ impl WaitCondition {
             .unwrap_or(limit)
             .min(limit);
         if let Some(url) = &self.response {
-            let id = arm(state, key, url, None, false, timeout).await?;
+            let id = arm(state, key, url, None, None, false, timeout).await?;
             return take(state, key, &id, timeout).await;
         }
         let outcome = if let Some(js) = &self.js {
@@ -186,7 +229,15 @@ impl WaitCondition {
             } else {
                 text_predicate(self.target.as_deref(), self.text.as_deref())
             };
-            observe(state, key, &predicate, timeout, self.interval).await?
+            observe_with_stability(
+                state,
+                key,
+                &predicate,
+                timeout,
+                self.interval,
+                self.stable_ms.unwrap_or(0),
+            )
+            .await?
         };
         matched(outcome)
     }
@@ -228,6 +279,17 @@ pub(super) async fn observe(
     timeout: Duration,
     interval: f64,
 ) -> Result<Value> {
+    observe_with_stability(state, key, predicate, timeout, interval, 0).await
+}
+
+async fn observe_with_stability(
+    state: &AppState,
+    key: &str,
+    predicate: &str,
+    timeout: Duration,
+    interval: f64,
+    stable_ms: u64,
+) -> Result<Value> {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -235,7 +297,7 @@ pub(super) async fn observe(
             return Ok(json!({"ok":false,"matched":false,"error":"timeout"}));
         }
         let expression = format!(
-            "({})({predicate},{},{})",
+            "({})({predicate},{},{},{stable_ms})",
             include_str!("wait.js"),
             remaining.as_millis(),
             (interval.max(0.02) * 1000.).min(i32::MAX as f64) as u64
@@ -260,6 +322,7 @@ pub(super) async fn observe(
 
 struct ResponseFilter<'a> {
     url: &'a str,
+    match_request: Option<&'a Value>,
     expect_json: Option<&'a Value>,
     fresh: bool,
 }
@@ -275,6 +338,9 @@ async fn network(
     let mut command = json!({"cmd":"networkWait","tabId":tab,"phase":phase,"id":id,"ttl":timeout.as_millis().clamp(1,i32::MAX as u128) as u64});
     if let Some(filter) = filter {
         command["url"] = json!(filter.url);
+        if let Some(matched) = filter.match_request {
+            command["matchRequest"] = matched.clone();
+        }
         if let Some(expected) = filter.expect_json {
             command["expectJson"] = expected.clone();
         }
@@ -302,6 +368,7 @@ async fn arm(
     state: &AppState,
     key: &str,
     url: &str,
+    match_request: Option<&Value>,
     expect_json: Option<&Value>,
     fresh: bool,
     timeout: Duration,
@@ -314,6 +381,7 @@ async fn arm(
         "arm",
         Some(ResponseFilter {
             url,
+            match_request,
             expect_json,
             fresh,
         }),
@@ -529,6 +597,7 @@ pub(super) async fn checked_click(
                     state,
                     key,
                     url,
+                    checks.match_request.as_ref(),
                     checks.expect_json.as_ref(),
                     true,
                     timeout + wait,

@@ -49,6 +49,8 @@ pub(crate) enum BatchStep {
         #[serde(skip_serializing_if = "Option::is_none")]
         wait_response: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
+        match_request: Option<Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         expect_text: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         expect_json: Option<Value>,
@@ -149,6 +151,7 @@ impl BatchStep {
             }
             Self::Click {
                 wait_response,
+                match_request,
                 expect_text,
                 expect_json,
                 wait_url,
@@ -158,6 +161,7 @@ impl BatchStep {
             } => {
                 ClickChecks {
                     wait_response: wait_response.clone(),
+                    match_request: match_request.clone(),
                     expect_text: expect_text.clone(),
                     expect_json: expect_json.clone(),
                     wait_url: wait_url.clone(),
@@ -313,6 +317,7 @@ impl BatchStep {
                 target,
                 ensure,
                 wait_response,
+                match_request,
                 expect_text,
                 expect_json,
                 wait_url,
@@ -329,6 +334,7 @@ impl BatchStep {
                     key,
                     ClickChecks {
                         wait_response: wait_response.clone(),
+                        match_request: match_request.clone(),
                         expect_text: expect_text.clone(),
                         expect_json: expect_json.clone(),
                         wait_url: wait_url.clone(),

@@ -17,13 +17,16 @@ pub(super) async fn fetch(
     timeout: Duration,
     fresh: bool,
     max_age: Option<u32>,
+    depth: Option<u32>,
 ) -> Result<(Arc<Vec<AxNode>>, bool)> {
     // 旧扩展忽略 snapshotAX，返回原始 nodes。自定义参数不能透传给 CDP。
     let tab_id = session_tab_id(state, session_key).await?;
     let compact = std::env::var("AGENT_BROWSER_CLI_AX_COMPACT").as_deref() != Ok("0");
     let ttl = max_age.unwrap_or(2000).clamp(1, 30000);
+    // 局部深度快照不参与完整树缓存，避免浅层树与完整树串用。
+    let cacheable = compact && !fresh && depth.is_none();
     // 保存本次请求的副本，防止另一并发请求替换缓存后版本与内容错配。
-    let previous = if compact && !fresh {
+    let previous = if cacheable {
         state
             .ax_cache
             .lock()
@@ -34,9 +37,13 @@ pub(super) async fn fetch(
     } else {
         None
     };
+    let params = match depth {
+        Some(d) => json!({ "depth": d }),
+        None => json!({}),
+    };
     let script = json!({
         "cmd": "cdp", "tabId": parse_tab_id(&tab_id)?,
-        "method": "Accessibility.getFullAXTree", "params": {},
+        "method": "Accessibility.getFullAXTree", "params": params,
         "snapshotAX": if compact { 1 } else { 0 },
         "fresh": fresh,
         "axMaxAge":ttl, "axKnown":previous.as_ref().map(|entry|&entry.id),
@@ -53,7 +60,7 @@ pub(super) async fn fetch(
         return Ok((matched.nodes.clone(), true));
     }
     let nodes = Arc::new(decode(reply)?);
-    if let Some(id) = id.filter(|_| compact && nodes.len() <= 12000) {
+    if let Some(id) = id.filter(|_| compact && depth.is_none() && nodes.len() <= 30000) {
         let mut cache = state.ax_cache.lock().await;
         if cache.entries.len() < 8 || cache.entries.contains_key(session_key) {
             cache.entries.insert(

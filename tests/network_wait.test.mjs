@@ -230,5 +230,44 @@ test('点击请求失败时返回原因', async () => {
   const failed = await wait('take', 'f');
   assert.equal(failed.ok, false);
   assert.match(failed.error, /response failed: ERR_ABORTED/);
+});
 
+test('同路径并发请求下 expect-json 不因首条不匹配而误判失败，继续校验后续在途响应', async () => {
+  const {wait, emit, finish, context} = harness({bodies: {
+    r1: {body: JSON.stringify({id: 1, ok: true}), base64Encoded: false},
+    r2: {body: JSON.stringify({id: 2, ok: true}), base64Encoded: false},
+  }});
+  await wait('arm', 'concurrent', 500, {url: 'POST /api/order/update', expectJson: {id: 2, ok: true}, fresh: true});
+  requestStart(context, 'r1', 'https://example.test/api/order/update');
+  requestStart(context, 'r2', 'https://example.test/api/order/update');
+  emit(1, 200, 'https://example.test/api/order/update', 'Fetch', 'r1');
+  finish(1, 'r1');
+  emit(1, 200, 'https://example.test/api/order/update', 'Fetch', 'r2');
+  finish(1, 'r2');
+  const outcome = await wait('take', 'concurrent');
+  assert.equal(outcome.ok, true, JSON.stringify(outcome));
+  assert.equal(outcome.response.requestId, 'r2');
+});
+
+test('matchRequest 按请求体 JSON 字段过滤同路径并发请求', async () => {
+  const {wait, emit, context} = harness();
+  await wait('arm', 'by-body', 500, {
+    url: 'POST /api/order/update',
+    matchRequest: {id: 211},
+    fresh: true,
+  });
+  context.onDebuggerEvent({tabId: 1}, 'Network.requestWillBeSent', {
+    requestId: 'r1',
+    request: {url: 'https://example.test/api/order/update', method: 'POST', postData: JSON.stringify({id: 100})},
+  });
+  context.onDebuggerEvent({tabId: 1}, 'Network.requestWillBeSent', {
+    requestId: 'r2',
+    request: {url: 'https://example.test/api/order/update', method: 'POST', postData: JSON.stringify({id: 211, action: 'save'})},
+  });
+  emit(1, 200, 'https://example.test/api/order/update', 'Fetch', 'r1');
+  emit(1, 201, 'https://example.test/api/order/update', 'Fetch', 'r2');
+  const outcome = await wait('take', 'by-body');
+  assert.equal(outcome.ok, true, JSON.stringify(outcome));
+  assert.equal(outcome.response.requestId, 'r2');
+  assert.equal(outcome.response.status, 201);
 });

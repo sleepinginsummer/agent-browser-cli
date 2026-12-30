@@ -2,12 +2,23 @@
 
 所有重要变更都会记录在这里。日期使用北京时间自然日。
 
-## v0.4.0 - 2026-12-30
+## v1.0.0 - 2026-12-30
 
-- 支持具名选项跨层排列、精简参数错误、`--version`、`capabilities` 和 `exec --stdin`。
-- 增加语义定位、跨域控件、增量快照、批量操作与回执、点击结果校验、多页任务和工作流。
-- Unix 安装优先使用原生入口。扩展目录改为 `assets/browser_bridge`，新增 webNavigation 权限以识别新页来源。升级时需要同步扩展并重载。
-- 精简主 Skill，低频用法移至命令参考。
+### 重大变更与架构升级
+
+- **原生入口与扩展升级**：Unix 安装优先使用原生 Rust 入口；Chrome 扩展目录重构为 `assets/browser_bridge`（v2.4），新增 `webNavigation` 权限以准确识别新开标签页来源。升级到 1.0.0 时需同步更新并重载扩展。
+- **许可证切换**：许可证调整为 `MITNC-1.0`（MIT + NO CLAUDE）。
+
+### 新增能力
+
+- **同路径并发请求精准关联**：`click` 与 `batch` 的 `click` 步骤新增 `--match-request` / `match_request`（支持请求体/URL 子串或请求体 JSON 字段子集过滤）；多条同路径请求并发在途时，`expect_json` 改为多候选队列串行校验，不再因先返回的无关响应误判失败。
+- **复杂页面稳定性增强**：
+  - `--ensure` 遮挡检测精确报告遮挡节点（`obscured by <tag#id.class>`）与视口外状态（`outside viewport`），方便定位弹窗或 Loading 遮罩。
+  - `fill --ensure` 增加下一帧（`requestAnimationFrame`）回读校验，捕获 React/Vue 受控组件异步把输入弹回旧值的情况并明确报 `VALUE_REVERTED`。
+  - `wait` 新增 `--stable-ms <1..=60000>`（配合 `--selector` / `--text`），要求条件成立后连续静默指定毫秒数无 DOM 变更，解决骨架屏与异步列表加载抖动。
+- **浅层 AX 快照与长页缓存优化**：`snapshot` 新增 `--depth <1..=64>` 参数透传浅层无障碍树采集；daemon 完整 AX 缓存节点上限从 `12,000` 提升至 `30,000`；`snapshot --fresh` 跳过前置版本检查减少一次页面脚本往返。
+- **语义定位、跨域、批处理与工作流**：新增 `find` 语义定位与命名定位器（`--save-locator`）、跨域 `frames` 控件快照与操作、`snapshot --diff` / `--controls` / `--viewport` 增量与分级感知、`batch` 批处理与 `--request-id` 幂等回执、`click` 结果校验（`--wait-response` / `--expect-json` / `--expect-text` / `--wait-url` / `--wait-new-tab`）、多页任务（`task` / `search-tabs` / `scan --parallel`）与工作流录制（`workflow` / `record`）。
+- **AI 友好 CLI 体验**：支持具名选项跨子命令自由排列、高频安全参数别名（`--tab-id` / `--output` / `--fullpage` 等）、精简参数错误提示、`--version` / `-V`、`capabilities` 离线能力查询以及 `exec --stdin` 标准输入脚本；精简主 Skill，低频说明移至 `references/operations.md`。
 
 ## v0.3.8 - 2026-12-10
 

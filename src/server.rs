@@ -130,6 +130,7 @@ struct SnapshotRequest {
     #[serde(default)]
     fresh: bool,
     ax_cache_ms: Option<u32>,
+    depth: Option<u32>,
     #[serde(flatten)]
     filters: locator::Filters,
     #[serde(default)]
@@ -161,6 +162,7 @@ struct TargetActionRequest {
     #[serde(flatten)]
     locator: locator::Options,
     wait_response: Option<String>,
+    match_request: Option<Value>,
     expect_text: Option<String>,
     expect_json: Option<Value>,
     wait_url: Option<String>,
@@ -2376,7 +2378,7 @@ async fn click(State(state): State<AppState>, Json(req): Json<TargetActionReques
             req.locator,
             SessionSelector::new(req.switch_tab_id, req.browser, req.profile),
             &req.target,
-            Some(json!({"wait_response":req.wait_response,"expect_text":req.expect_text,"expect_json":req.expect_json,"wait_url":req.wait_url,"wait_new_tab":req.wait_new_tab})),
+            Some(json!({"wait_response":req.wait_response,"match_request":req.match_request,"expect_text":req.expect_text,"expect_json":req.expect_json,"wait_url":req.wait_url,"wait_new_tab":req.wait_new_tab})),
             options,
         )
         .await
@@ -2909,6 +2911,7 @@ async fn snapshot_page(state: &AppState, req: SnapshotRequest) -> Result<Value> 
         timeout,
         req.fresh || req.details,
         req.ax_cache_ms,
+        req.depth,
     )
     .await?;
     let document = json!(nodes.first().and_then(|node| node.backend_dom_node_id));
