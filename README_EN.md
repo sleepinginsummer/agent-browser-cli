@@ -50,15 +50,15 @@ And it keeps context lean (measured on a 303-control order page with `o200k_base
 
 ## Comparison with Similar Tools
 
-| Dimension | agent-browser-cli (v1.0.0) | Playwright MCP / Puppeteer | Custom CDP / Ad-hoc Scripts |
+| Dimension | agent-browser-cli (v1.0.0) | Playwright MCP / Puppeteer | Built-in Browser AI Extensions (e.g., Kimi / Claude) |
 | --- | --- | --- | --- |
-| **Login State & Cookies** | Reuses your real logged-in Chrome directly | Launches a clean browser by default; requires profile juggling | Requires launching Chrome manually with remote debugging port |
-| **Per-Command Latency** | **4–12 ms** (native Rust + persistent daemon) | Hundreds of ms to seconds per call | Fresh process + handshake each run |
-| **Context Token Footprint** | Minimal (`--viewport`, `--controls`, `--diff`, `--depth`) | Often dumps huge full-page trees | Manual trimming required |
-| **Complex Web App Reliability** | `--ensure` blocker element diagnostics, next-frame `fill` read-back (`VALUE_REVERTED`), `wait --stable-ms` debounce | Requires custom wait/retry boilerplate | Fully manual |
-| **Concurrent Same-Path APIs** | `--match-request` body/query filter + multi-candidate `expect_json` validation | Easy to mix up concurrent calls to the same endpoint | Must wire CDP Network events manually |
-| **Multi-Step & Idempotency** | `batch --request-id` runs form fill + submit atomically with replayable receipts | Multi-turn round trips; risk of duplicate submit on reconnect | No built-in receipts |
-| **Small-Model Friendliness** | Flexible flag order + common aliases; **95%** first-turn accuracy on dual-model benchmarks | Strict schema; small models often misorder or misname flags | Prone to quoting/syntax errors |
+| **Login State & Cookies** | Reuses your real logged-in Chrome directly | Launches a clean browser by default; requires profile juggling | Reuses browser login state, but stays inside the extension sidebar |
+| **Per-Command Latency** | **4–12 ms** (native Rust + persistent daemon) | Hundreds of ms to seconds per call | Often relies on screenshot + vision turns, taking seconds per step |
+| **Context Token Footprint** | Minimal (`--viewport`, `--controls`, `--diff`, `--depth`) | Often dumps huge full-page trees | Repeated screenshots or large DOM dumps consume more tokens |
+| **Complex Web App Reliability** | `--ensure` blocker element diagnostics, next-frame `fill` read-back (`VALUE_REVERTED`), `wait --stable-ms` debounce | Requires custom wait/retry boilerplate | Vision-based clicks can miss behind loading masks or controlled inputs |
+| **Concurrent Same-Path APIs** | `--match-request` body/query filter + multi-candidate `expect_json` validation | Easy to mix up concurrent calls to the same endpoint | Mostly visual observation; hard to inspect and assert raw API payloads |
+| **Multi-Step & Local Workflows** | `batch --request-id` atomic execution + receipts; integrates seamlessly with local code, terminal, SSH, and DB tools | Works with local tools, but multi-turn without built-in receipts | Focused on in-browser single steps; hard to embed in local dev/CI pipelines |
+| **Model Flexibility & Accuracy** | Flexible flag order + common aliases; works with any agent/model (**95%** dual-model accuracy) | Strict schema; small models often misorder or misname flags | Usually tied to a single vendor's hosted model |
 
 ---
 
