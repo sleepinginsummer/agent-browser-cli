@@ -74,7 +74,7 @@ pub struct RectInfo {
     pub height: f64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ElementDomInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tag: Option<String>,
@@ -102,6 +102,9 @@ pub struct ElementDomInfo {
     pub visible: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dom_error: Option<String>,
+    // 仅用于旧 @e 控件快照的 --ensure 行身份校验，不进入旧 AX/details 输出或协议序列化。
+    #[serde(skip)]
+    pub guard: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -124,6 +127,7 @@ pub struct SnapshotCache {
     pub generation: u64,
     pub url: String,
     pub refs: HashMap<String, ElementRef>,
+    pub baseline: crate::server::delta::Baseline,
 }
 
 #[derive(Debug)]

@@ -64,8 +64,11 @@ async function handleExtMessage(msg, sender) {
   if (msg.cmd === 'cookies') return await handleCookies(msg, sender);
   if (msg.cmd === 'cdp') return await handleCDP(msg, sender);
   if (msg.cmd === 'batch') return await handleBatch(msg, sender);
+  if (msg.cmd === 'frameControls') return await handleFrameControls(msg);
   if (msg.cmd === 'openTab') return await handleOpenTab(msg);
   if (msg.cmd === 'closeTab') return await handleCloseTab(msg, sender);
+  if (msg.cmd === 'networkWait') return await handleNetworkWait(msg, sender);
+  if (msg.cmd === 'tabWait') return await handleTabWait(msg, sender);
   if (msg.cmd === 'networkStart') return await handleNetworkStart(msg, sender);
   if (msg.cmd === 'networkList') return await handleNetworkList(msg, sender);
   if (msg.cmd === 'networkDetail') return await handleNetworkDetail(msg, sender);
@@ -225,6 +228,7 @@ function debugDetachAlarmName(tabId) {
 }
 
 function scheduleDebugDetach(session, reason = 'idle') {
+  if (session?.responseWaiters?.size) return;
   if (!session || !session.attached || session.network || session.console) return;
   session.detachReason = reason;
   chrome.alarms.create(debugDetachAlarmName(session.tabId), { delayInMinutes: DEBUG_DETACH_DELAY_MS / 60000 });
@@ -236,6 +240,288 @@ function resolveTabId(msg, sender) {
   return tabId;
 }
 
+// 在扩展隔离世界中记录文档变化，不向页面暴露节点、表单内容或缓存。
+// 直接赋值 input.value 不触发 DOM 事件，因此每次额外在本地比较控件状态。
+// 在各 frame 独立的扩展世界执行，跨域时只访问 Chrome 已授权的文档。
+// 引用保留弱指针和本次快照编号，导航或替换元素后绝不按索引重新查找。
+// 在扩展隔离世界中记录文档变化，不向页面暴露节点、表单内容或缓存。
+// 直接赋值 input.value 不触发 DOM 事件，因此每次额外在本地比较控件状态。
+// 在各 frame 独立的扩展世界执行，跨域时只访问 Chrome 已授权的文档。
+// 引用保留弱指针和本次快照编号，导航或替换元素后绝不按索引重新查找。
+// --ensure 只校验当前 frame 文档；父 frame 是否被遮挡无法在子文档内确认。
+function frameControls(options) {
+  const key = Symbol.for('agent-browser-cli.frame');
+  const STALE_ERROR = 'frame 引用失效。请用 snapshot --frame 编号 --limit 10 重新获取，并直接用最新 @f 引用执行 fill 或 click，翻页会替换引用';
+  const NAVIGATION_ERROR = 'frame 发生导航，已拒绝操作，请重新获取该 frame 快照';
+  const meta = {origin: location.origin, title: document.title.slice(0, 120)};
+  if (options.mode === 'list') return meta;
+  // 不返回输入值或全文，只在目标文档里核对指定的可见结果。
+  if (options.mode === 'wait') return new Promise(resolve => {
+    let timer, deadline;
+    const observer = new MutationObserver(check);
+    function done(result) {
+      observer.disconnect();
+      clearTimeout(timer);
+      clearTimeout(deadline);
+      resolve(result);
+    }
+    function check() {
+      clearTimeout(timer);
+      let node;
+      try { node = options.selector ? document.querySelector(options.selector) : document.body; }
+      catch (error) { done({error:error.message}); return; }
+      if (node && (!options.text || node.innerText?.includes(options.text))) {
+        done({matched:true}); return;
+      }
+      timer = setTimeout(check, options.interval);
+    }
+    observer.observe(document, {subtree:true,childList:true,attributes:true,characterData:true});
+    deadline = setTimeout(() => done({error:'等待 frame 内容超时'}), options.timeout);
+    check();
+  });
+  if (options.mode === 'snapshot') {
+    const nodes = [], rows = [];
+    const nonce = Array.from(crypto.getRandomValues(new Uint32Array(2)), n => n.toString(16)).join('');
+    let total = 0;
+    for (const el of document.querySelectorAll('input:not([type=hidden]),textarea,select,button,a[href],[role=button],[contenteditable=true]')) {
+      if (!el.getClientRects().length || getComputedStyle(el).visibility !== 'visible' || el.closest('[inert],[aria-hidden=true]')) continue;
+      if (total++ < options.offset || nodes.length >= options.limit) continue;
+      const inputRole = ({checkbox:'checkbox',radio:'radio',number:'spinbutton',range:'slider',search:'searchbox',submit:'button',reset:'button',button:'button'})[el.type] || 'textbox';
+      const role = el.getAttribute('role') || ({A:'link',BUTTON:'button',SELECT:'combobox',TEXTAREA:'textbox',INPUT:inputRole})[el.tagName] || 'textbox';
+      const name = el.getAttribute('aria-label') || el.labels?.[0]?.innerText || el.placeholder ||
+        (el.matches('input,textarea,select') ? '' : el.innerText) || el.title || '';
+      rows.push({role, name: name.trim().slice(0, 160), tag: el.localName});
+      nodes.push(new WeakRef(el));
+    }
+    globalThis[key] = {nonce, nodes, href: location.href};
+    return {...meta, total, rows, nonce};
+  }
+  const cached = globalThis[key];
+  const el = cached?.nonce === options.nonce ? cached.nodes[options.index]?.deref() : null;
+  if (!el?.isConnected) return {error: STALE_ERROR};
+  if (typeof cached.href === 'string' && cached.href !== location.href) return {error: NAVIGATION_ERROR};
+  if (options.mode === 'text') return {value: el.innerText ?? el.textContent};
+  if (options.mode !== 'click' && options.mode !== 'fill') return {error: '未知 frame 操作'};
+
+  const mode = options.mode;
+  const startDocument = document;
+  const startURL = location.href;
+  const parentOf = node => node.assignedSlot || node.parentElement || node.getRootNode?.().host || null;
+  const ancestor = (node, test) => {
+    for (let n = node; n; n = parentOf(n)) if (test(n)) return true;
+    return false;
+  };
+  const disabled = node => node.matches(':disabled,[disabled]') ||
+    ancestor(node, n => n.matches('[aria-disabled=true i],[inert]'));
+  const visible = node => {
+    if (!node.isConnected || ancestor(node, n => n.matches('[inert],[aria-hidden=true]'))) return false;
+    for (let n = node; n; n = parentOf(n)) {
+      const style = getComputedStyle(n);
+      if (style.visibility !== 'visible' || style.display === 'none') return false;
+    }
+    const rect = node.getBoundingClientRect();
+    return node.getClientRects().length > 0 && rect.width > 0 && rect.height > 0;
+  };
+  // 仅在当前 frame 文档内做中心点命中测试；跨域父文档不在这里，无法判断父 frame 遮挡。
+  const geometry = node => {
+    const rect = node.getBoundingClientRect();
+    const width = window.innerWidth || document.documentElement?.clientWidth || 0;
+    const height = window.innerHeight || document.documentElement?.clientHeight || 0;
+    const left = Math.max(0, rect.left), right = Math.min(width, rect.right);
+    const top = Math.max(0, rect.top), bottom = Math.min(height, rect.bottom);
+    if (!(right > left) || !(bottom > top)) return null;
+    const x = (left + right) / 2, y = (top + bottom) / 2;
+    for (let target = node; target; target = target.getRootNode?.().host || null) {
+      const root = target.getRootNode();
+      const hit = root?.elementFromPoint ? root.elementFromPoint(x, y) : document.elementFromPoint(x, y);
+      if (!hit || !ancestor(hit, n => n === target)) return null;
+    }
+    return [rect.left, rect.top, rect.width, rect.height].join(',');
+  };
+  const staleNow = () => {
+    const current = globalThis[key];
+    return current !== cached || current?.nonce !== options.nonce ||
+      cached.nodes[options.index]?.deref() !== el || !el.isConnected;
+  };
+  const navigated = () => location.href !== startURL || document !== startDocument;
+  const fillable = () => el.matches('input:not([type=file]),textarea');
+  const readonly = () => el.readOnly || el.matches('[aria-readonly=true i]');
+  const perform = () => {
+    if (mode === 'click') {
+      el.click();
+      return {value: {success: true, tag: el.tagName}};
+    }
+    if (!fillable()) return {error: 'frame 目标不可编辑'};
+    if (!options.ensure && readonly()) return {error: 'frame 目标不可编辑'};
+    el.focus();
+    if (options.ensure && (staleNow() || navigated() || disabled(el) || readonly() ||
+        !visible(el) || !geometry(el))) {
+      return {error: 'fill target changed during focus'};
+    }
+    el.value = (options.payload.append ? el.value : '') + options.payload.value;
+    el.dispatchEvent(new Event('input', {bubbles: true}));
+    el.dispatchEvent(new Event('change', {bubbles: true}));
+    return {value: {success: true, tag: el.tagName}};
+  };
+
+  if (!options.ensure) {
+    if (disabled(el)) return {error: 'frame 控件不可用'};
+    return perform();
+  }
+  if (mode === 'fill' && !fillable()) return {error: 'frame 目标不可编辑'};
+  return (async () => {
+    const deadline = performance.now() + (Number.isFinite(options.waitMs) ? Math.max(0, options.waitMs) : 0);
+    const interval = Math.max(20, Number(options.intervalMs) || 50);
+    let previous, last, reason = 'not visible or hidden';
+    for (;;) {
+      if (staleNow()) return {error: STALE_ERROR};
+      if (navigated()) return {error: NAVIGATION_ERROR};
+      let rect;
+      if (!visible(el)) reason = 'not visible or hidden';
+      else if (disabled(el)) reason = 'disabled';
+      else if (mode === 'fill' && readonly()) reason = 'read-only';
+      else if (ancestor(el, n => getComputedStyle(n).opacity === '0')) reason = 'transparent';
+      else {
+        if (previous !== el || !last) el.scrollIntoView?.({block: 'center', inline: 'center', behavior: 'instant'});
+        rect = geometry(el);
+        if (!rect) reason = 'obscured or outside viewport';
+        else if (previous !== el || rect !== last) reason = 'unstable';
+        else if (performance.now() <= deadline) break;
+      }
+      previous = el;
+      last = rect;
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) return {error: `ensure timeout: ${reason}`};
+      await new Promise(resolve => setTimeout(resolve, Math.min(remaining, interval)));
+    }
+    if (staleNow()) return {error: STALE_ERROR};
+    if (navigated()) return {error: NAVIGATION_ERROR};
+    return perform();
+  })();
+}
+
+async function handleFrameControls(msg) {
+  try {
+    const target = msg.frame === 'all' ? {tabId: msg.tabId, allFrames: true} : {tabId: msg.tabId, frameIds: [msg.frame]};
+    if (target.allFrames && !['list', 'snapshot'].includes(msg.options.mode)) throw new Error('写操作必须指定 frame');
+    const results = await chrome.scripting.executeScript({target, func: frameControls, args: [msg.options]});
+    if (!results?.length) {
+      if (!['list', 'snapshot'].includes(msg.options.mode)) throw new Error('frame 已不存在或不可访问，已拒绝操作');
+      throw new Error('没有可访问的 frame');
+    }
+    const frames = [];
+    for (const entry of results) {
+      const frameId = entry.frameId;
+      const result = await entry.result;
+      if (!result || result.error) throw new Error(result?.error || '无法读取 frame');
+      if (result.rows) result.rows.forEach((row, i) => { row.ref = '@f' + frameId + '-' + result.nonce + '-' + i; });
+      delete result.nonce;
+      frames.push({frameId, ...result});
+    }
+    return {ok: true, data: frames};
+  } catch (error) {
+    const message = String(error?.message || error || '');
+    if (msg.options?.mode !== 'list' && msg.options?.mode !== 'snapshot' &&
+        /frame.*(?:removed|navigat)|navigated|context.*destroyed|Cannot find context|Promise was collected|No frame with id|No tab with id|tab was closed|页面已导航|导航/i.test(message)) {
+      return {ok: false, error: 'frame 在操作前发生导航或已移除，已拒绝操作，请重新获取该 frame 快照'};
+    }
+    return {ok: false, error: message};
+  }
+}
+function axRevision(ttl) {
+  if (document.readyState !== 'complete' || document.getAnimations().some(a => a.playState === 'running')) return null;
+  const key = Symbol.for('agent-browser-cli.ax-revision');
+  let watch = globalThis[key];
+  if (!watch) {
+    watch = { id: crypto.randomUUID(), rev: 0 };
+    globalThis[key] = watch;
+    const dirty = () => { watch.rev++; };
+    watch.observer = new MutationObserver(dirty);
+    watch.observer.observe(document, {subtree:true, attributes:true, childList:true, characterData:true});
+    const controller = new AbortController();
+    for (const event of ['input', 'change', 'focusin', 'focusout', 'resize', 'hashchange', 'pageshow', 'slotchange', 'load']) {
+      addEventListener(event, dirty, {capture:true, signal:controller.signal});
+    }
+    watch.dispose = () => {
+      watch.observer.disconnect();
+      controller.abort();
+      delete globalThis[key];
+    };
+  }
+  clearTimeout(watch.timer);
+  watch.timer = setTimeout(watch.dispose, ttl + 1000);
+  if (watch.observer.takeRecords().length) watch.rev++;
+  // 文档观察器看不到影子树内部的变化，存在开放影子树时直接重采。
+  if (watch.checkedRevision !== watch.rev) {
+    watch.hasShadow = Array.prototype.some.call(document.querySelectorAll('*'), el => !!el.shadowRoot);
+    watch.checkedRevision = watch.rev;
+  }
+  if (watch.hasShadow) return null;
+  const fields = document.querySelectorAll('input, textarea, select');
+  if (fields.length > 1000 || document.querySelector('input[type=password],iframe,frame')) return null;
+  const values = Array.from(fields, el => [el.value, el.checked, el.selectedIndex]);
+  const next = JSON.stringify([location.href, innerWidth, innerHeight, scrollX, scrollY, values]);
+  if (watch.last !== next) { watch.rev++; watch.last = next; }
+  return watch.id + ':' + watch.rev;
+}
+
+async function readAXRevision(tabId, ttl) {
+  try {
+    const [stamp] = await chrome.scripting.executeScript({target:{tabId}, func:axRevision, args:[ttl]});
+    return stamp?.result || null;
+  } catch (error) {
+    // 受限页面可能不允许注入，照常走完整 CDP 请求。
+    return null;
+  }
+}
+
+// 导航、解除调试和新文档接管时，旧请求即使迟到也不能重新写入缓存。
+function invalidateAX(session) {
+  if (session.axCache) clearTimeout(session.axCache.timer);
+  session.axCache = null;
+  session.axLoading = null;
+}
+async function readAXTree(session, msg) {
+  const tabId = session.tabId;
+  // 只有默认根文档完整树允许复用。深度、frame 参数不能串用。
+  if (Object.keys(msg.params || {}).length) {
+    const result = await chrome.debugger.sendCommand({tabId}, msg.method, msg.params);
+    return Array.isArray(result?.nodes) ? compactAXTree(result.nodes) : result;
+  }
+  const ttl = Number.isInteger(msg.axMaxAge) ? Math.max(1, Math.min(30000, msg.axMaxAge)) : 2000;
+  const before = await readAXRevision(tabId, ttl);
+  const cached = session.axCache;
+  if (before && !msg.fresh && cached?.stamp === before && performance.now() - cached.at < ttl) {
+    // 只有 daemon 持有的版本也一致，才能省略树。旧客户端仍收到完整数据。
+    if (msg.axKnown === cached.data.axId) {
+      return {axId:cached.data.axId, unchanged:true, cacheHit:true};
+    }
+    return {...cached.data, cacheHit:true};
+  }
+  if (cached) clearTimeout(cached.timer);
+  session.axCache = null;
+  // 同一版本并发翻页共享采集。强制重采始终独立发送 CDP 指令。
+  if (before && !msg.fresh && session.axLoading?.stamp === before) return session.axLoading.pending;
+  const job = {stamp:before};
+  session.axLoading = job;
+  job.pending = (async () => {
+    const result = await chrome.debugger.sendCommand({tabId}, msg.method, msg.params || {});
+    if (!Array.isArray(result?.nodes)) return result;
+    const data = compactAXTree(result.nodes);
+    if (before && before === await readAXRevision(tabId, ttl) && session.axLoading === job) {
+      data.axId = crypto.randomUUID();
+      const entry = {stamp:before, data, at:performance.now()};
+      session.axCache = entry;
+      entry.timer = setTimeout(() => { if (session.axCache === entry) session.axCache = null; }, ttl + 50);
+    }
+    return data;
+  })();
+  try {
+    return await job.pending;
+  } finally {
+    if (session.axLoading === job) session.axLoading = null;
+  }
+}
 function getDebugSession(tabId) {
   let session = debugSessions.get(tabId);
   if (!session) {
@@ -300,6 +586,7 @@ async function ensureDebugAttached(session) {
 
 async function detachDebugSession(session, reason = 'manual') {
   if (!session) return;
+  invalidateAX(session);
   await chrome.alarms.clear(debugDetachAlarmName(session.tabId)).catch(() => null);
   if (session.attached) {
     try { await chrome.debugger.detach({ tabId: session.tabId }); } catch (e) {
@@ -307,6 +594,7 @@ async function detachDebugSession(session, reason = 'manual') {
     }
   }
   session.attached = false;
+  for (const id of session.responseWaiters?.keys() || []) releaseResponseWait(session, id, 'debugger detached');
   session.network = false;
   session.console = false;
   session.detachReason = null;
@@ -326,6 +614,299 @@ async function detachAllDebugSessions(reason = 'cleanup') {
     await detachDebugSession(session, reason);
   }
   debugSessions.clear();
+}
+
+// 期望 JSON 与响应体大小限制：响应体只在扩展内读取和校验，不回传正文。
+const MAX_EXPECT_JSON_BYTES = 64 * 1024;
+const MAX_RESPONSE_BODY_BYTES = 1024 * 1024;
+
+function utf8ByteLength(value) {
+  const text = String(value ?? '');
+  let bytes = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code < 0x80) bytes += 1;
+    else if (code < 0x800) bytes += 2;
+    else if (code >= 0xD800 && code <= 0xDBFF && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xDC00 && next <= 0xDFFF) {
+        bytes += 4;
+        i++;
+      } else bytes += 3;
+    } else bytes += 3;
+  }
+  return bytes;
+}
+
+function decodeBase64Bytes(raw) {
+  const clean = String(raw ?? '').replace(/\s+/g, '');
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  if (clean.length % 4 === 1) throw new Error('invalid base64 body');
+  const padding = clean.endsWith('==') ? 2 : clean.endsWith('=') ? 1 : 0;
+  const bytes = new Uint8Array(Math.max(0, Math.floor(clean.length * 3 / 4) - padding));
+  let out = 0;
+  let buffer = 0;
+  let bits = 0;
+  for (let i = 0; i < clean.length; i++) {
+    const ch = clean[i];
+    if (ch === '=') break;
+    const value = alphabet.indexOf(ch);
+    if (value < 0) throw new Error('invalid base64 body');
+    buffer = (buffer << 6) | value;
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      bytes[out++] = (buffer >> bits) & 0xff;
+      buffer &= bits ? (1 << bits) - 1 : 0;
+    }
+  }
+  return bytes.subarray(0, out);
+}
+
+function utf8Decode(bytes) {
+  let out = '';
+  const chars = [];
+  for (let i = 0; i < bytes.length;) {
+    const b0 = bytes[i++];
+    let code = 0xFFFD;
+    if (b0 < 0x80) code = b0;
+    else if (b0 >= 0xC2 && b0 <= 0xDF && i < bytes.length) {
+      const b1 = bytes[i++];
+      if ((b1 & 0xC0) === 0x80) code = ((b0 & 0x1F) << 6) | (b1 & 0x3F);
+      else i--;
+    } else if (b0 >= 0xE0 && b0 <= 0xEF && i + 1 < bytes.length) {
+      const b1 = bytes[i++], b2 = bytes[i++];
+      if ((b1 & 0xC0) === 0x80 && (b2 & 0xC0) === 0x80) {
+        const value = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F);
+        if (value >= 0x800) code = value;
+      } else i -= 2;
+    } else if (b0 >= 0xF0 && b0 <= 0xF4 && i + 2 < bytes.length) {
+      const b1 = bytes[i++], b2 = bytes[i++], b3 = bytes[i++];
+      if ((b1 & 0xC0) === 0x80 && (b2 & 0xC0) === 0x80 && (b3 & 0xC0) === 0x80) {
+        const value = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F);
+        if (value >= 0x10000 && value <= 0x10FFFF) code = value;
+      } else i -= 3;
+    }
+    chars.push(code);
+    if (chars.length >= 2048) {
+      out += String.fromCodePoint(...chars);
+      chars.length = 0;
+    }
+  }
+  if (chars.length) out += String.fromCodePoint(...chars);
+  return out;
+}
+
+function responseHeaderLength(headers) {
+  if (!headers || typeof headers !== 'object') return null;
+  for (const key of Object.keys(headers)) {
+    if (key.toLowerCase() === 'content-length') {
+      const value = Number(headers[key]);
+      return Number.isFinite(value) && value >= 0 ? value : null;
+    }
+  }
+  return null;
+  return null;
+}
+
+// 点击可用“POST /api/save”限定方法和路径。普通 URL 子串保持兼容。
+function urlMatchesWait(entry, url) {
+  if (typeof url !== 'string' || !url.includes(entry.url)) return false;
+  if (!entry.exactPath) return true;
+  try { return new URL(url).pathname === entry.url; }
+  catch { return false; }
+}
+
+function validateExpectJson(value) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error('expectJson must be a JSON object');
+  }
+  if (utf8ByteLength(JSON.stringify(value)) > MAX_EXPECT_JSON_BYTES) {
+    throw new Error(`expectJson exceeds ${MAX_EXPECT_JSON_BYTES} bytes`);
+  }
+}
+
+function jsonValueEqual(actual, expected) {
+  if (actual === expected) return true;
+  if (actual === null || expected === null || typeof actual !== 'object' || typeof expected !== 'object') return false;
+  const actualArray = Array.isArray(actual);
+  const expectedArray = Array.isArray(expected);
+  if (actualArray !== expectedArray) return false;
+  if (expectedArray) {
+    if (actual.length !== expected.length) return false;
+    for (let i = 0; i < expected.length; i++) {
+      if (!jsonValueEqual(actual[i], expected[i])) return false;
+    }
+    return true;
+  }
+  const actualKeys = Object.keys(actual);
+  const expectedKeys = Object.keys(expected);
+  if (actualKeys.length !== expectedKeys.length) return false;
+  for (const key of expectedKeys) {
+    if (!Object.prototype.hasOwnProperty.call(actual, key) || !jsonValueEqual(actual[key], expected[key])) return false;
+  }
+  return true;
+}
+
+function expectJsonFieldDifference(actual, expected) {
+  if (actual === null || typeof actual !== 'object' || Array.isArray(actual)) {
+    return 'response body is not a JSON object';
+  }
+  for (const key of Object.keys(expected)) {
+    if (!Object.prototype.hasOwnProperty.call(actual, key)) return `missing field ${JSON.stringify(key)}`;
+    if (!jsonValueEqual(actual[key], expected[key])) return `field ${JSON.stringify(key)} does not match`;
+  }
+  return null;
+}
+
+// Arm and acknowledge before the caller clicks. Keep the first matching event
+// even if it arrives before the caller asks for the result.
+function resolveResponseWait(session, entry, outcome) {
+  if (!entry || entry.done) return;
+  if (session.responseWaiters?.get(entry.id) !== entry) return;
+  entry.done = true;
+  clearTimeout(entry.timer);
+  entry.outcome = outcome;
+  const waiters = entry.waiters || [];
+  entry.waiters = [];
+  for (const resolve of waiters) resolve(outcome);
+}
+
+
+function waitResponseOutcome(entry) {
+  if (entry.done) return Promise.resolve(entry.outcome);
+  return new Promise(resolve => (entry.waiters ??= []).push(resolve));
+}
+
+
+function releaseResponseWait(session, id, error) {
+  const entry = session.responseWaiters?.get(id);
+  if (!entry) return;
+  clearTimeout(entry.timer);
+  session.responseWaiters.delete(id);
+  if (!entry.done) {
+    entry.done = true;
+    entry.outcome = { ok: false, error };
+    const waiters = entry.waiters || [];
+    entry.waiters = [];
+    for (const resolve of waiters) resolve(entry.outcome);
+  }
+  if (!session.responseWaiters.size && session.attached && !session.network) {
+    chrome.debugger.sendCommand({ tabId: session.tabId }, 'Network.disable', {}).catch(() => {});
+    scheduleDebugDetach(session, 'network-wait');
+  }
+}
+
+function completeJsonResponseWait(session, entry, requestId, encodedDataLength) {
+  const response = entry.candidate?.response || { requestId };
+  const contentLength = responseHeaderLength(entry.candidate?.headers);
+  const fail = (message) => {
+    resolveResponseWait(session, entry, { ok: false, error: `expect-json: ${message}`, response });
+  };
+  if (contentLength !== null && contentLength > MAX_RESPONSE_BODY_BYTES) {
+    fail(`response body exceeds ${MAX_RESPONSE_BODY_BYTES} bytes`);
+    return;
+  }
+  if (typeof encodedDataLength === 'number' && Number.isFinite(encodedDataLength) && encodedDataLength > MAX_RESPONSE_BODY_BYTES) {
+    fail(`response body exceeds ${MAX_RESPONSE_BODY_BYTES} bytes`);
+    return;
+  }
+  (async () => {
+    try {
+      if (!session.attached) throw new Error('debugger detached');
+      const body = await chrome.debugger.sendCommand({ tabId: session.tabId }, 'Network.getResponseBody', { requestId });
+      if (session.responseWaiters?.get(entry.id) !== entry || entry.done) return;
+      let text;
+      if (body?.base64Encoded) {
+        const bytes = decodeBase64Bytes(body.body);
+        if (bytes.length > MAX_RESPONSE_BODY_BYTES) {
+          fail(`response body exceeds ${MAX_RESPONSE_BODY_BYTES} bytes`);
+          return;
+        }
+        text = utf8Decode(bytes);
+      } else {
+        text = String(body?.body ?? '');
+        if (utf8ByteLength(text) > MAX_RESPONSE_BODY_BYTES) {
+          fail(`response body exceeds ${MAX_RESPONSE_BODY_BYTES} bytes`);
+          return;
+        }
+      }
+      let parsed;
+      try {
+        parsed = JSON.parse(text);
+      } catch (_) {
+        fail('response body is not valid JSON');
+        return;
+      }
+      const difference = expectJsonFieldDifference(parsed, entry.expectJson);
+      if (difference) {
+        fail(difference);
+        return;
+      }
+      resolveResponseWait(session, entry, { ok: true, response });
+    } catch (error) {
+      if (session.responseWaiters?.get(entry.id) !== entry || entry.done) return;
+      fail(`could not read response body: ${error?.message || error}`);
+    }
+  })();
+}
+
+async function handleNetworkWait(msg, sender) {
+  try {
+    const tabId = resolveTabId(msg, sender);
+    const session = getDebugSession(tabId);
+    const entries = session.responseWaiters ??= new Map();
+    const { id, phase } = msg;
+    if (!id) throw new Error('missing network wait id');
+    if (phase === 'arm') {
+      if (!msg.url || typeof msg.url !== 'string' || entries.has(id)) throw new Error('invalid network wait');
+      const expectJson = msg.expectJson ?? null;
+      if (expectJson !== null) validateExpectJson(expectJson);
+      // Share attach across concurrent waiters for this tab.
+      session.networkReady ??= (async () => {
+        await ensureDebugAttached(session);
+        if (!session.network && !entries.size) {
+          try {
+            await chrome.debugger.sendCommand({ tabId }, 'Network.enable', {});
+          } catch (error) {
+            scheduleDebugDetach(session, 'network-wait-error');
+            throw error;
+          }
+        }
+      })().finally(() => { session.networkReady = null; });
+      await session.networkReady;
+      const fresh = msg.fresh === true;
+      const strict = fresh && /^(GET|POST|PUT|PATCH|DELETE|HEAD) (\/[^?#\s]*)$/.exec(msg.url);
+      const url = strict ? strict[2] : msg.url;
+      const exactPath = !!strict;
+      const now = Date.now();
+      const ttl = Number(msg.ttl);
+      const deadline = now + (Number.isFinite(ttl) && ttl > 0 ? ttl : 0);
+      const timer = setTimeout(() => releaseResponseWait(session, id, 'response timeout'), Math.max(1, deadline - now));
+      entries.set(id, {
+        id, url, expectJson, exactPath, method: strict ? strict[1] : null,
+        fresh,
+        activatedAt: fresh ? now / 1000 : null,
+        started: new Map(),
+        timer, done: false, outcome: null, waiters: [],
+        candidate: null, finalizing: false,
+      });
+      return { ok: true, armed: id };
+    }
+    if (phase === 'cancel') {
+      releaseResponseWait(session, id, 'cancelled');
+      return { ok: true };
+    }
+    const entry = entries.get(id);
+    if (!entry || phase !== 'take') throw new Error('network wait expired or detached');
+    clearTimeout(entry.timer);
+    if (!entry.done) entry.timer = setTimeout(() => releaseResponseWait(session, id, 'response timeout'), msg.ttl);
+    const outcome = await waitResponseOutcome(entry);
+    releaseResponseWait(session, id, 'finished');
+    return outcome;
+  } catch (e) {
+    return { ok: false, error: e.message };
+  }
 }
 
 async function handleNetworkStart(msg, sender) {
@@ -398,6 +979,12 @@ async function handleNetworkStop(msg, sender) {
   try {
     const tabId = resolveTabId(msg, sender);
     const session = getDebugSession(tabId);
+    if (session.responseWaiters?.size) {
+      session.network = false;
+      session.requests.clear();
+      session.requestOrder = [];
+      return { ok: true, status: 'stopped', cleared: true, tabId };
+    }
     if (session.attached) {
       try { await chrome.debugger.sendCommand({ tabId }, 'Network.disable', {}); } catch (_) {}
     }
@@ -408,6 +995,141 @@ async function handleNetworkStop(msg, sender) {
     return { ok: true, status: 'stopped', cleared: true, tabId };
   } catch (e) {
     return { ok: false, error: e.message };
+  }
+}
+
+const tabWaiters = new Map();
+const MAX_TAB_WAIT_CANDIDATES = 32;
+
+function tabWaitPayload(tab) {
+  return {
+    id: tab.id,
+    url: tab.url ?? tab.pendingUrl ?? '',
+    title: tab.title || '',
+    windowId: tab.windowId ?? null,
+    openerTabId: tab.openerTabId ?? null
+  };
+}
+
+function settleTabWait(entry, outcome) {
+  if (!entry || entry.done) return;
+  entry.done = true;
+  clearTimeout(entry.timer);
+  entry.resolve(outcome);
+}
+
+function releaseTabWait(id, error) {
+  const entry = tabWaiters.get(id);
+  if (!entry) return;
+  clearTimeout(entry.timer);
+  tabWaiters.delete(id);
+  if (!entry.done) {
+    entry.done = true;
+    entry.resolve({ ok: false, error });
+  }
+}
+
+function resolveTabWaitSuccess(entry, tab) {
+  if (!entry || entry.done) return;
+  settleTabWait(entry, { ok: true, tab: tabWaitPayload(tab) });
+}
+
+async function handleTabWait(msg, sender) {
+  try {
+    const tabId = resolveTabId(msg, sender);
+    const { id, phase } = msg;
+    if (!id) throw new Error('missing tab wait id');
+    if (phase === 'arm') {
+      if (tabWaiters.has(id)) throw new Error('invalid tab wait');
+      const kind = msg.kind === 'newTab' ? 'newTab' : msg.kind === 'url' ? 'url' : null;
+      if (!kind) throw new Error('invalid tab wait kind');
+      if (kind === 'url' && (typeof msg.url !== 'string' || !msg.url)) throw new Error('invalid tab wait url');
+      if (kind === 'newTab' && msg.url !== undefined && msg.url !== null && (typeof msg.url !== 'string' || !msg.url)) {
+        throw new Error('invalid tab wait url');
+      }
+      let resolve;
+      const result = new Promise(done => { resolve = done; });
+      const entry = {
+        id,
+        kind,
+        tabId,
+        url: kind === 'newTab' ? (msg.url ?? null) : msg.url,
+        candidates: new Set(),
+        result,
+        resolve,
+        done: false,
+        timer: null
+      };
+      entry.timer = setTimeout(() => releaseTabWait(id, 'tab wait timeout'), msg.ttl);
+      tabWaiters.set(id, entry);
+      return { ok: true, armed: id };
+    }
+    if (phase === 'cancel') {
+      releaseTabWait(id, 'cancelled');
+      return { ok: true };
+    }
+    const entry = tabWaiters.get(id);
+    if (!entry || phase !== 'take') throw new Error('tab wait expired or cancelled');
+    clearTimeout(entry.timer);
+    if (!entry.done) entry.timer = setTimeout(() => releaseTabWait(id, 'tab wait timeout'), msg.ttl);
+    // 点击后取值时再核对一次当前 URL，避免页面已在目标 URL 而不产生更新事件。
+    if (entry.kind === 'url' && !entry.done && typeof chrome.tabs?.get === 'function') {
+      try {
+        const tab = await chrome.tabs.get(entry.tabId);
+        if (!entry.done && String(tab?.url || tab?.pendingUrl || '').includes(entry.url)) {
+          resolveTabWaitSuccess(entry, tab);
+        }
+      } catch (_) {}
+    }
+    const outcome = await entry.result;
+    releaseTabWait(id, 'finished');
+    return outcome;
+  } catch (e) {
+    return { ok: false, error: e.message };
+  }
+}
+
+function handleTabWaitCreated(tab) {
+  if (!tab || !Number.isInteger(tab.id)) return;
+  const url = String(tab.url || tab.pendingUrl || '');
+  for (const entry of tabWaiters.values()) {
+    if (entry.kind !== 'newTab' || entry.done) continue;
+    // 只认当前点击标签页作为 opener 打开的新标签页。
+    if (tab.openerTabId !== entry.tabId) continue;
+    if (entry.candidates.size < MAX_TAB_WAIT_CANDIDATES) entry.candidates.add(tab.id);
+    if (!entry.url || url.includes(entry.url)) resolveTabWaitSuccess(entry, tab);
+  }
+}
+
+function handleTabWaitUpdated(tabId, changeInfo, tab) {
+  if (!Number.isInteger(tabId)) return;
+  const url = typeof changeInfo?.url === 'string' ? changeInfo.url : String(tab?.url || '');
+  for (const entry of tabWaiters.values()) {
+    if (entry.done) continue;
+    if (entry.kind === 'url' && entry.tabId === tabId) {
+      if (url.includes(entry.url)) {
+        const info = Object.assign({}, tab && typeof tab === 'object' ? tab : {}, { id: tabId, url });
+        resolveTabWaitSuccess(entry, info);
+      }
+    } else if (entry.kind === 'newTab' && entry.candidates?.has(tabId)) {
+      if (entry.url && url.includes(entry.url)) {
+        const info = Object.assign({}, tab && typeof tab === 'object' ? tab : {}, {
+          id: tabId,
+          url,
+          openerTabId: entry.tabId
+        });
+        resolveTabWaitSuccess(entry, info);
+      }
+    }
+  }
+}
+
+function handleTabWaitRemoved(tabId) {
+  for (const entry of tabWaiters.values()) {
+    if (entry.done) continue;
+    if ((entry.kind === 'url' && entry.tabId === tabId) || (entry.kind === 'newTab' && entry.candidates?.has(tabId))) {
+      settleTabWait(entry, { ok: false, error: 'tab was closed before wait completed' });
+    }
   }
 }
 
@@ -520,6 +1242,65 @@ function onDebuggerEvent(source, method, params) {
   if (!tabId) return;
   const session = debugSessions.get(tabId);
   if (!session) return;
+  if (method === 'Network.requestWillBeSent' && session.responseWaiters?.size) {
+    const requestId = params.requestId;
+    const requestUrl = typeof params.request?.url === 'string' ? params.request.url : '';
+    const wallTime = typeof params.wallTime === 'number' && Number.isFinite(params.wallTime) ? params.wallTime : null;
+    for (const entry of session.responseWaiters.values()) {
+      if (entry.done || !entry.fresh || entry.activatedAt == null || !requestId) continue;
+      if (wallTime !== null && wallTime < entry.activatedAt) continue;
+      if (entry.method && params.request?.method !== entry.method) continue;
+      if (!urlMatchesWait(entry, requestUrl)) continue;
+      if (entry.started.size < 2048) entry.started.set(requestId, { url: requestUrl, wallTime });
+    }
+  }
+  if (method === 'Network.responseReceived' && session.responseWaiters?.size && params.type !== 'Preflight') {
+    const response = params.response || {};
+    const { url, status, headers } = response;
+    for (const entry of session.responseWaiters.values()) {
+      if (entry.done || !urlMatchesWait(entry, url)) continue;
+      if (entry.fresh && (entry.activatedAt == null || !entry.started?.has(params.requestId))) continue;
+      const metadata = { requestId: params.requestId, url, status, resourceType: params.type };
+      if (entry.expectJson) {
+        if (entry.candidate) continue;
+        const contentLength = responseHeaderLength(headers);
+        if (contentLength !== null && contentLength > MAX_RESPONSE_BODY_BYTES) {
+          resolveResponseWait(session, entry, { ok: false, error: `expect-json: response body exceeds ${MAX_RESPONSE_BODY_BYTES} bytes`, response: metadata });
+        } else {
+          entry.candidate = { requestId: params.requestId, response: metadata, headers };
+        }
+      } else {
+        resolveResponseWait(session, entry, { ok: true, response: metadata });
+      }
+    }
+  }
+  if (session.responseWaiters?.size && method === 'Network.loadingFinished') {
+    for (const entry of session.responseWaiters.values()) {
+      if (!entry.expectJson || entry.done || entry.finalizing || !entry.candidate || entry.candidate.requestId !== params.requestId) continue;
+      if (entry.fresh && !entry.started?.has(params.requestId)) continue;
+      entry.finalizing = true;
+      completeJsonResponseWait(session, entry, params.requestId, params.encodedDataLength);
+    }
+  }
+  if (session.responseWaiters?.size && method === 'Network.loadingFailed') {
+    for (const entry of session.responseWaiters.values()) {
+      if (!entry.expectJson || entry.done || !entry.candidate || entry.candidate.requestId !== params.requestId) continue;
+      resolveResponseWait(session, entry, { ok: false, error: `expect-json: response failed: ${params.errorText || 'network error'}`, response: entry.candidate.response });
+    }
+    for (const entry of session.responseWaiters.values()) {
+      if (!entry.fresh || entry.done || !entry.started?.has(params.requestId)) continue;
+      if (entry.candidate && entry.candidate.requestId === params.requestId) continue;
+      const started = entry.started.get(params.requestId);
+      if (!started?.url || !urlMatchesWait(entry, started.url)) continue;
+      const message = `response failed: ${params.errorText || 'network error'}`;
+      resolveResponseWait(session, entry, {
+        ok: false,
+        error: entry.expectJson ? `expect-json: ${message}` : message,
+      });
+    }
+  }
+  // Temporary listeners must not populate the user's network recording.
+  if (method.startsWith('Network.') && !session.network) return;
   if (method === 'Network.requestWillBeSent') {
     const item = rememberRequest(session, params.requestId);
     item.url = params.request?.url || item.url;
@@ -580,7 +1361,9 @@ function onDebuggerDetach(source) {
   chrome.alarms.clear(debugDetachAlarmName(source.tabId));
   const session = debugSessions.get(source.tabId);
   if (session) {
+    invalidateAX(session);
     session.attached = false;
+    for (const id of session.responseWaiters?.keys() || []) releaseResponseWait(session, id, 'debugger detached');
     session.network = false;
     session.console = false;
     session.detachReason = null;
@@ -696,7 +1479,17 @@ async function handleBatch(msg, sender) {
         const session = getDebugSession(tabId);
         await ensureDebugAttached(session);
         touchedSessions.add(session);
-        R.push(await chrome.debugger.sendCommand({ tabId }, c.method, resolve$N(c.params)));
+        const response = await chrome.debugger.sendCommand({ tabId }, c.method, resolve$N(c.params));
+        // 控件描述在首项，后续只用节点编号。丢弃完整属性，减少跨进程传输。
+        if (c.controlRefs && c.method === 'Runtime.evaluate') {
+          const items = response?.result?.deepSerializedValue?.value;
+          if (Array.isArray(items)) {
+            for (let i = 1; i < items.length; i++) {
+              items[i] = {value: {backendNodeId: items[i]?.value?.backendNodeId}};
+            }
+          }
+        }
+        R.push(response);
       } else {
         R.push({ ok: false, error: 'unknown cmd: ' + c.cmd });
       }
@@ -709,6 +1502,39 @@ async function handleBatch(msg, sender) {
   }
 }
 
+// 这些角色自身不会产生引用或上下文。逆序遍历保留未知角色和所有有效子节点的祖先。
+
+const axInertRoles = new Set([
+  '', 'none', 'generic', 'StaticText', 'InlineTextBox', 'paragraph', 'LineBreak',
+  'list', 'listitem', 'ListMarker', 'group', 'image', 'code', 'emphasis', 'strong',
+  'table', 'rowgroup', 'row', 'cell', 'columnheader', 'rowheader', 'separator',
+]);
+
+function compactAXTree(nodes) {
+  const removed = new Set();
+  const kept = [];
+  // Drop sources, relatedNodes and properties. Preserve typed non-string
+  // values so the daemon still uses its own number and boolean formatting.
+  const field = ax => ax?.value == null ? undefined :
+    typeof ax.value === 'string' ? { value: ax.value } : { type: ax.type, value: ax.value };
+  for (let i = nodes.length - 1; i >= 0; --i) {
+    const node = nodes[i];
+    const children = node.childIds?.filter(id => !removed.has(id));
+    if (!children?.length && axInertRoles.has(node.role?.value ?? '')) {
+      removed.add(node.nodeId);
+      continue;
+    }
+    kept.push({
+      nodeId: node.nodeId,
+      childIds: children?.length ? children : undefined,
+      backendDOMNodeId: node.backendDOMNodeId,
+      role: field(node.role), name: field(node.name),
+      value: field(node.value), description: field(node.description),
+    });
+  }
+  return { nodes: kept.reverse() };
+}
+
 async function handleCDP(msg, sender) {
   const tabId = msg.tabId || sender.tab?.id;
   if (!tabId) return { ok: false, error: 'no tabId' };
@@ -718,7 +1544,9 @@ async function handleCDP(msg, sender) {
   const session = getDebugSession(tabId);
   try {
     await ensureDebugAttached(session);
-    const result = await chrome.debugger.sendCommand({ tabId }, msg.method, msg.params || {});
+    const result = msg.snapshotAX === 1 && msg.method === 'Accessibility.getFullAXTree'
+      ? await readAXTree(session, msg)
+      : await chrome.debugger.sendCommand({ tabId }, msg.method, msg.params || {});
     scheduleDebugDetach(session, 'cdp-idle');
     return { ok: true, data: result };
   } catch (e) {
@@ -976,6 +1804,7 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
   if (alarm.name.startsWith(DEBUG_DETACH_ALARM_PREFIX)) {
     const tabId = Number(alarm.name.slice(DEBUG_DETACH_ALARM_PREFIX.length));
     const session = debugSessions.get(tabId);
+    if (session?.responseWaiters?.size) return;
     if (session?.attached && !session.network && !session.console) {
       await detachDebugSession(session, session.detachReason || 'delayed-idle');
     }
@@ -1085,7 +1914,10 @@ async function handleWsExec(data) {
 async function connectWS() {
   await loadWsPort();
   if (ws && ws.readyState <= 1) return; // CONNECTING or OPEN
-  if (!(await isServerAlive())) {
+  const ready = await isServerAlive();
+  // 启动事件和首次探测可能同时触发；等待期间另一路已连接时不能覆盖它。
+  if (ws && ws.readyState <= 1) return;
+  if (!ready) {
     console.warn('[TMWD-WS] Server not ready, retrying later:', getWsUrl());
     ws = null;
     scheduleProbe();
@@ -1102,16 +1934,19 @@ async function connectWS() {
     scheduleProbe();
     return;
   }
+  const socket = ws;
   ws.onopen = async () => {
     console.log('[TMWD-WS] Connected!');
     scheduleKeepalive(); // Keep SW alive while connected
     resetProbeDelay();
     await loadClientIdentity();
     const tabs = await queryScriptableTabs();
-    ws.send(JSON.stringify(withClientIdentity({
+    const fileAccess = await chrome.extension.isAllowedFileSchemeAccess();
+    if (socket !== ws || socket.readyState !== WebSocket.OPEN) return;
+    socket.send(JSON.stringify(withClientIdentity({
       type: 'ext_ready',
       extension_version: extensionVersion,
-      file_scheme_access: await chrome.extension.isAllowedFileSchemeAccess(),
+      file_scheme_access: fileAccess,
       tabs: tabs.map(t => ({ id: t.id, url: t.url, title: t.title }))
     })));
     console.log('[TMWD-WS] Sent ext_ready with', tabs.length, 'tabs');
@@ -1146,6 +1981,7 @@ async function connectWS() {
     }
   };
   ws.onclose = async () => {
+    if (socket !== ws) return;
     console.log('[TMWD-WS] Disconnected');
     ws = null;
     // daemon crash/kill 时 server.rs 无法发送 debugClearAll，扩展必须自行释放 CDP attach。
@@ -1186,15 +2022,31 @@ async function sendTabsUpdate() {
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
   const tabs = await queryScriptableTabs();
   await loadClientIdentity();
+  const fileAccess = await chrome.extension.isAllowedFileSchemeAccess();
+  if (ws?.readyState !== WebSocket.OPEN) return;
   ws.send(JSON.stringify(withClientIdentity({
     type: 'tabs_update',
     extension_version: extensionVersion,
-    file_scheme_access: await chrome.extension.isAllowedFileSchemeAccess(),
+    file_scheme_access: fileAccess,
     tabs: tabs.map(t => ({ id: t.id, url: t.url, title: t.title }))
   })));
 }
-chrome.tabs.onUpdated.addListener((_, changeInfo) => {
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  const session = debugSessions.get(tabId);
+  if (session && (changeInfo.status || changeInfo.url)) invalidateAX(session);
+  handleTabWaitUpdated(tabId, changeInfo, tab);
   if (changeInfo.status === 'complete') sendTabsUpdate();
 });
-chrome.tabs.onRemoved.addListener(() => sendTabsUpdate());
-chrome.tabs.onCreated.addListener(() => sendTabsUpdate());
+chrome.tabs.onRemoved.addListener((tabId) => {
+  handleTabWaitRemoved(tabId);
+  sendTabsUpdate();
+});
+// 后台页创建新标签时，tabs.openerTabId 可能是前台页。按导航事件核对实际来源。
+chrome.webNavigation?.onCreatedNavigationTarget?.addListener(({sourceTabId, tabId, url}) => {
+  if (!tabWaiters.size) return;
+  handleTabWaitCreated({id:tabId, openerTabId:sourceTabId, url});
+});
+chrome.tabs.onCreated.addListener((tab) => {
+  if (!chrome.webNavigation?.onCreatedNavigationTarget) handleTabWaitCreated(tab);
+  sendTabsUpdate();
+});

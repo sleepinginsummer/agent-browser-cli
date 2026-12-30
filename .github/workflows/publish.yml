@@ -178,7 +178,7 @@ jobs:
           mkdir -p dist
           rm -f dist/chrome-extensions.zip
           # 压缩包根目录直接放扩展文件，拖入浏览器扩展页即可安装。
-          (cd assets/tmwd_cdp_bridge && zip -r ../../dist/chrome-extensions.zip .)
+          (cd assets/browser_bridge && zip -r ../../dist/chrome-extensions.zip .)
 
       - name: Create release
         shell: bash

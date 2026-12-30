@@ -1,0 +1,9 @@
+<!doctype html><meta charset="utf-8"><title>CLI 订单测试</title>
+<style>body{margin:0}header,article{height:50px}</style>
+<header><input id="q" aria-label="关键词"><input id="city" aria-label="城市"><button id="go">查询</button><output id="out"></output></header>
+<main></main>
+<script>
+// 保持与 Ego Lite 对测时相同的订单、行高和交互，供性能回归使用。
+for(let i=1;i<=300;i++) document.querySelector('main').insertAdjacentHTML('beforeend',`<article>订单 ${i} 金额 ${(i*137)%997} 元 <button>详情 ${i}</button></article>`);
+document.querySelector('#go').onclick=()=>{document.querySelector('#out').textContent=document.querySelector('#q').value+'/'+document.querySelector('#city').value};
+</script>

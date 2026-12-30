@@ -1,3 +1,7 @@
+mod args;
+mod locate;
+mod workflow;
+
 use crate::{config, server};
 use anyhow::{anyhow, Context, Result};
 use clap::{Args, Parser, Subcommand};
@@ -25,6 +29,8 @@ const REQUEST_GRACE_SECS: f64 = 5.0;
 const EXEC_MONITOR_STAGES: f64 = 3.0;
 const TARGET_MONITOR_STAGES: f64 = 5.0;
 const MOUSE_CLICK_MONITOR_STAGES: f64 = 8.0;
+/// 与扩展侧保持一致：期望 JSON 序列化后最多 64 KiB。
+const MAX_EXPECT_JSON_BYTES: usize = 64 * 1024;
 
 /// 客户端最多等多久：串行段数 × --timeout + 额外等待 + 容错。
 fn request_wait_secs(timeout: f64, stages: f64, extra: f64) -> f64 {
@@ -32,14 +38,28 @@ fn request_wait_secs(timeout: f64, stages: f64, extra: f64) -> f64 {
 }
 
 #[derive(Debug, Parser)]
-#[command(name = "agent-browser-cli")]
+#[command(name = "agent-browser-cli", version)]
 pub struct Cli {
+    /// 限定到指定任务创建的标签页
+    #[arg(long, global = true)]
+    task: Option<String>,
     #[command(subcommand)]
     command: CommandKind,
 }
 
 #[derive(Debug, Subcommand)]
 enum CommandKind {
+    /// 创建、查看或结束任务
+    #[command(subcommand)]
+    Task(workflow::TaskAction),
+    /// 保存或运行参数化 batch
+    #[command(subcommand)]
+    Workflow(workflow::WorkflowAction),
+    /// 手动录制任务内的 batch 模板
+    #[command(subcommand)]
+    Record(workflow::RecordAction),
+    /// 跨标签页搜索标题、URL 和正文
+    SearchTabs(workflow::SearchArgs),
     Tabs(TabsArgs),
     Tabtree(TabtreeArgs),
     Lookup(LookupCommand),
@@ -47,8 +67,20 @@ enum CommandKind {
     ProfileLabel(ProfileLabelCommand),
     Scan(ScanArgs),
     Exec(ExecArgs),
+    /// 依次执行 fill/click/text/select/check/press/wait/extract/assert/scroll/hover/find/snapshot，省略数组时从 stdin 读取
+    Batch(BatchArgs),
+    /// 查询 batch --request-id 的阶段或结果
+    Result {
+        request_id: String,
+    },
+    /// 等待 CSS 元素、页面文本、URL、JS 条件或新的网络响应
+    Wait(WaitArgs),
     Snapshot(SnapshotArgs),
-    Click(TargetCommandArgs),
+    /// 列出当前扩展有权限读取的 frame
+    Frames(TabOnlyArgs),
+    /// 搜索可见控件，支持关键词、role=button[name="保存"] 或语义选项
+    Find(locate::FindArgs),
+    Click(ClickArgs),
     Fill(FillCommandArgs),
     #[command(name = "send-keys")]
     SendKeys(SendKeysCommandArgs),
@@ -62,6 +94,8 @@ enum CommandKind {
     Open(OpenArgs),
     Close(CloseArgs),
     Status,
+    /// 列出轻量能力与限制（不启动 daemon）
+    Capabilities,
     Logs(LogsArgs),
     Doctor,
     #[command(name = "install-skill")]
@@ -96,8 +130,18 @@ struct TabtreeArgs {
 
 #[derive(Debug, Args)]
 struct ScanArgs {
-    #[arg(long)]
-    tab: Option<String>,
+    /// 每页正文最多返回的 Unicode 字符数
+    #[arg(long, conflicts_with = "tabs_only")]
+    max_chars: Option<std::num::NonZeroUsize>,
+    /// 指定标签，多个编号用逗号分隔，例如 --tab 12,13
+    #[arg(long, alias = "tabs", value_delimiter = ',')]
+    tab: Vec<String>,
+    /// 扫描所有匹配的标签页
+    #[arg(long, conflicts_with = "tab")]
+    all: bool,
+    /// 并发数，省略数值时为 4，未指定 --tab 时扫描全部
+    #[arg(long, num_args=0..=1, default_missing_value="4", value_parser=clap::value_parser!(u8).range(1..=16))]
+    parallel: Option<u8>,
     #[arg(long)]
     browser: Option<String>,
     #[arg(long)]
@@ -111,11 +155,113 @@ struct ScanArgs {
 }
 
 #[derive(Debug, Args)]
+struct ClickArgs {
+    /// 成功时精简输出，保留操作结果及校验信息
+    #[arg(long)]
+    compact: bool,
+    #[command(flatten)]
+    locator: server::locator::Options,
+    #[command(flatten)]
+    target_args: TargetCommandArgs,
+    /// 匹配新请求的 URL 子串，或用 "POST /api/save" 限定方法及精确路径
+    #[arg(long)]
+    wait_response: Option<String>,
+    /// 点击后核对页面包含指定文本
+    #[arg(long)]
+    expect_text: Option<String>,
+    /// 期望响应的 JSON 对象字段子集（需同时指定 --wait-response）
+    #[arg(long)]
+    expect_json: Option<String>,
+    /// 点击后等待页面 URL 包含指定子串
+    #[arg(long)]
+    wait_url: Option<String>,
+    /// 点击后等待当前标签页打开的新标签页
+    #[arg(long)]
+    wait_new_tab: bool,
+}
+
+#[derive(Debug, Args)]
+struct WaitArgs {
+    /// 在授权的子文档中等待 --selector 或 --text
+    #[arg(long, conflicts_with_all=["url","change","js","response"])]
+    frame: Option<u32>,
+    /// 等待指定 CSS 元素或其子树发生下一次 DOM 变化
+    #[arg(long)]
+    change: Option<String>,
+    #[arg(long, alias = "target")]
+    selector: Option<String>,
+    #[arg(long)]
+    text: Option<String>,
+    /// URL 子串
+    #[arg(long)]
+    url: Option<String>,
+    #[arg(long)]
+    js: Option<String>,
+    /// 新响应的 URL 子串
+    #[arg(long, alias = "wait-response")]
+    response: Option<String>,
+    #[arg(long)]
+    tab: Option<String>,
+    #[arg(long)]
+    browser: Option<String>,
+    #[arg(long)]
+    profile: Option<String>,
+    #[arg(long, default_value_t = 30.0)]
+    timeout: f64,
+    #[arg(long, default_value_t = 0.1)]
+    interval: f64,
+}
+
+#[derive(Debug, Args)]
+#[command(
+    after_help = r##"步骤为 JSON 数组，每步用 action 指定动作，参数名用下划线。也可从 stdin 读取。
+  fill    {"action":"fill","target":"#name","value":"小林","ensure":true}
+  select  {"action":"select","target":"#city","value":"sh"}  匹配 option.value
+  check   {"action":"check","target":"#agree","checked":true}
+  click   {"action":"click","target":"#save","ensure":true,"wait_response":"POST /api/save","expect_json":{"success":true},"expect_text":"保存成功","wait_timeout":10}
+  click 还支持 wait_url 和 wait_new_tab，先注册监听再点击。
+  wait    {"action":"wait","selector":"#result","text":"完成"}
+  assert  {"action":"assert","target":"#total","equals":"100"}
+  text    {"action":"text","target":"#result"}
+  extract {"action":"extract","target":"article","fields":{"name":".name","price":".price"},"limit":3}
+  press   {"action":"press","key":"Enter"}
+  scroll  {"action":"scroll","y":500}
+  hover   {"action":"hover","target":"#help"}
+  find    {"action":"find","role":"button","name":"保存"}
+  snapshot {"action":"snapshot","controls":true}
+同一页顺序执行，失败停止且不回滚。需回执时将提交按钮的 click 放进带唯一 --request-id 的 batch。
+成功时 --compact 只输出最后一步。result ID 的 replayed 表示复用回执，reexecuted=false 表示没有重复执行。"##
+)]
+struct BatchArgs {
+    /// 在当前 daemon 中保留 10 分钟回执，重复请求不重放
+    #[arg(long)]
+    request_id: Option<String>,
+    steps: Option<String>,
+    #[arg(long)]
+    tab: Option<String>,
+    #[arg(long)]
+    browser: Option<String>,
+    #[arg(long)]
+    profile: Option<String>,
+    #[arg(long, default_value_t = 30.0)]
+    timeout: f64,
+    #[arg(long)]
+    compact: bool,
+}
+#[derive(Debug, Args)]
 struct ExecArgs {
+    /// 直接执行异步 JS 函数体，需显式 return，不监控弹窗或新标签页
+    #[arg(long, conflicts_with_all = ["monitor", "wait_js"])]
+    fast: bool,
+    #[arg(long)]
+    compact: bool,
     #[arg(default_value = "")]
     script: String,
     #[arg(long)]
     file: Option<PathBuf>,
+    /// 从标准输入读取脚本（最多 1 MiB），与脚本参数、--file 互斥
+    #[arg(long, conflicts_with_all = ["file", "script"])]
+    stdin: bool,
     #[arg(long)]
     tab: Option<String>,
     #[arg(long)]
@@ -136,6 +282,31 @@ struct ExecArgs {
 
 #[derive(Debug, Args)]
 struct SnapshotArgs {
+    /// 按 frame 编号或 all 读取控件，分页参数对每个 frame 单独生效
+    #[arg(long, alias="frames", conflicts_with_all=["viewport","fresh","details","diff","max_chars"])]
+    frame: Option<String>,
+    /// 忽略扩展的短时 AX 缓存，强制重新读取完整无障碍树
+    #[arg(long)]
+    fresh: bool,
+    /// 静态页完整 AX 的最长复用时间（毫秒，默认 2000，上限 30000）
+    #[arg(long, value_parser=clap::value_parser!(u32).range(1..=30000),conflicts_with_all=["frame","details","fresh","viewport","controls","max_chars"])]
+    ax_cache_ms: Option<u32>,
+    /// 仅输出同一范围中增删或属性变化的控件，首次返回基线
+    #[arg(long, conflicts_with = "max_chars")]
+    diff: bool,
+    #[command(flatten)]
+    filters: server::locator::Filters,
+    /// 按完整控件分页，限制输出字符数（含标题和分页信息）
+    #[arg(long, conflicts_with = "details")]
+    max_chars: Option<usize>,
+    /// 仅列出当前视口内的常用控件（主文档）
+    #[arg(long, conflicts_with_all = ["controls", "details"])]
+    viewport: bool,
+    /// 列出整个主文档的常用控件
+    #[arg(long, conflicts_with = "details")]
+    controls: bool,
+    #[arg(long, conflicts_with = "details")]
+    compact: bool,
     #[arg(long)]
     tab: Option<String>,
     #[arg(long)]
@@ -154,6 +325,8 @@ struct SnapshotArgs {
 
 #[derive(Debug, Args)]
 struct TargetCommandArgs {
+    /// CSS、最近快照的 @e/@f 引用，或 find 保存的 locator=NAME
+    #[arg(default_value = "")]
     target: String,
     #[arg(long)]
     tab: Option<String>,
@@ -175,7 +348,12 @@ struct TargetCommandArgs {
 
 #[derive(Debug, Args)]
 struct FillCommandArgs {
-    target: String,
+    /// 成功时精简输出，保留操作结果及校验信息
+    #[arg(long)]
+    compact: bool,
+    #[command(flatten)]
+    locator: server::locator::Options,
+    target: Option<String>,
     value: Option<String>,
     #[arg(long)]
     tab: Option<String>,
@@ -236,8 +414,10 @@ struct ScreenshotArgs {
     selector: Option<String>,
     #[arg(long)]
     out: Option<PathBuf>,
+    /// PNG 尝试无损压缩，仅在文件变小时采用；也支持 jpeg / jpg
     #[arg(long, default_value = "png")]
     format: String,
+    /// JPEG 质量（1–100，默认 80）
     #[arg(long)]
     quality: Option<u8>,
     #[arg(long)]
@@ -478,8 +658,42 @@ struct ProfileLabelClearArgs {
 }
 
 pub fn run() -> Result<()> {
-    let cli = Cli::parse();
-    match cli.command {
+    let cli = match Cli::try_parse_from(env::args_os()) {
+        Ok(cli) => cli,
+        Err(error) if !error.use_stderr() => error.exit(),
+        Err(error) => {
+            eprintln!("{}", args::diagnostic(&error));
+            std::process::exit(error.exit_code());
+        }
+    };
+    let task_name = cli.task.clone();
+    if let CommandKind::Capabilities = &cli.command {
+        print_json(capabilities_value());
+        return Ok(());
+    }
+    if let CommandKind::Result { request_id } = &cli.command {
+        ensure_server()?;
+        print_json(request(
+            "POST",
+            "/batch/result",
+            Some(json!({"request_id":request_id,"task":task_name})),
+            3.0,
+        )?);
+        return Ok(());
+    }
+    let (command, mut task) = match workflow::prepare(cli)? {
+        Some(prepared) => prepared,
+        None => return Ok(()),
+    };
+    match command {
+        CommandKind::Task(_) | CommandKind::Workflow(_) | CommandKind::Record(_) => unreachable!(),
+        CommandKind::SearchTabs(args) => workflow::search(args, task.as_ref()),
+        CommandKind::Tabs(args) if task.is_some() => workflow::tabs(args, task.as_ref()),
+        CommandKind::Scan(args)
+            if task.is_some() || args.all || args.parallel.is_some() || args.tab.len() > 1 =>
+        {
+            workflow::scan(args, task.as_ref())
+        }
         CommandKind::Daemon => {
             let runtime = tokio::runtime::Runtime::new()?;
             runtime.block_on(server::run_daemon())
@@ -528,31 +742,110 @@ pub fn run() -> Result<()> {
         CommandKind::ProfileLabel(args) => run_profile_label_command(args),
         CommandKind::Scan(args) => {
             ensure_server()?;
-            print_json(request(
+            let mut response = request(
                 "POST",
                 "/scan",
                 Some(json!({
                     "tabs_only": args.tabs_only,
                     "text_only": args.text_only,
-                    "switch_tab_id": args.tab,
+                    "switch_tab_id": args.tab.first(),
                     "browser": args.browser,
                     "profile": args.profile,
                     "timeout": args.timeout,
                 })),
                 request_wait_secs(args.timeout, 1.0, 0.0),
+            )?;
+            if response["ok"] == true {
+                workflow::scan::cap(&mut response["result"], args.max_chars);
+            }
+            print_json(response);
+            Ok(())
+        }
+        CommandKind::Wait(args) => {
+            let condition = server::WaitCondition {
+                target: args.selector,
+                change: args.change,
+                text: args.text,
+                url: args.url,
+                js: args.js,
+                response: args.response,
+                timeout: Some(args.timeout),
+                interval: args.interval,
+            };
+            condition.validate()?;
+            ensure_server()?;
+            print_json(request(
+                "POST",
+                if args.frame.is_some() {
+                    "/frames/wait"
+                } else {
+                    "/wait"
+                },
+                Some(json!({
+                    "switch_tab_id":args.tab, "browser":args.browser, "profile":args.profile,
+                    "condition":condition,
+                    "frame":args.frame,
+                })),
+                request_wait_secs(args.timeout, 1.0, 0.0),
             )?);
             Ok(())
         }
-        CommandKind::Exec(args) => {
+        CommandKind::Result { .. } => unreachable!("回执查询已处理"),
+        CommandKind::Batch(args) => {
+            let input = match args.steps {
+                Some(value) => value,
+                None => io::read_to_string(io::stdin())?,
+            };
+            let steps: Vec<server::BatchStep> = serde_json::from_str(&input)?;
+            if steps.is_empty() {
+                return Err(anyhow!("batch 至少需要一步操作"));
+            }
+            for (index, step) in steps.iter().enumerate() {
+                step.validate()
+                    .with_context(|| format!("batch step {}", index + 1))?;
+            }
             ensure_server()?;
-            let script = if let Some(file) = args.file {
+            let response = request(
+                "POST",
+                if args.request_id.is_some() {
+                    "/batch/tracked"
+                } else {
+                    "/batch"
+                },
+                Some(json!({
+                    "switch_tab_id":args.tab, "browser":args.browser, "profile":args.profile,
+                    "steps":steps, "timeout":args.timeout,
+                    "request_id":args.request_id, "task":task_name,
+                })),
+                request_wait_secs(args.timeout, 1.0, 0.0),
+            )?;
+            if let Some(scope) = &mut task {
+                if response["replayed"] != true {
+                    scope.record_batch(&response, &steps)?;
+                }
+            }
+            if args.compact && response["ok"] == true {
+                println!("{}", response["result"]["last"]);
+            } else {
+                print_json(response);
+            }
+            Ok(())
+        }
+        CommandKind::Exec(args) => {
+            let script = if args.stdin {
+                args::read_stdin_limited(io::stdin().lock(), args::EXEC_STDIN_MAX_BYTES)?
+            } else if let Some(file) = args.file {
                 std::fs::read_to_string(file)?
             } else {
                 args.script
             };
-            print_json(request(
+            if task.is_some() {
+                workflow::check_script(&script)?;
+            }
+            ensure_server()?;
+            let mut response = request(
                 "POST",
-                "/exec",
+                if args.fast { "/eval" } else { "/exec" },
                 Some(json!({
                     "script": script,
                     "switch_tab_id": args.tab,
@@ -573,32 +866,147 @@ pub fn run() -> Result<()> {
                     },
                     0.0,
                 ),
-            )?);
+            )?;
+            if task.is_some() {
+                workflow::strip_new_tabs(&mut response);
+            }
+            if args.compact && args.fast && response["ok"] == true {
+                println!("{}", response["result"]["js_return"]);
+            } else if args.compact {
+                println!("{response}");
+            } else {
+                print_json(response);
+            }
             Ok(())
         }
-        CommandKind::Snapshot(args) => {
+        CommandKind::Find(args) => locate::find(args),
+        CommandKind::Frames(args) => {
             ensure_server()?;
             print_json(request(
                 "POST",
-                "/snapshot",
-                Some(json!({
-                    "switch_tab_id": args.tab,
-                    "browser": args.browser,
-                    "profile": args.profile,
-                    "offset": args.offset,
-                    "limit": args.limit,
-                    "details": args.details,
-                    "timeout": args.timeout,
-                })),
+                "/frames",
+                Some(
+                    json!({"switch_tab_id":args.tab,"browser":args.browser,"profile":args.profile,"timeout":args.timeout}),
+                ),
                 args.timeout,
             )?);
             Ok(())
         }
-        CommandKind::Click(args) => run_target_command("/click", TARGET_MONITOR_STAGES, args),
-        CommandKind::MouseClick(args) => {
-            run_target_command("/mouse-click", MOUSE_CLICK_MONITOR_STAGES, args)
+        CommandKind::Snapshot(args) => {
+            if args.ax_cache_ms.is_some() && args.filters.active() {
+                return Err(anyhow!("--ax-cache-ms 仅适用于完整 AX 快照"));
+            }
+            if args.frame.is_some() && args.filters.active() {
+                return Err(anyhow!("--frame 不能组合主文档筛选参数"));
+            }
+            ensure_server()?;
+            let response = request(
+                "POST",
+                if args.frame.is_some() {
+                    "/frames"
+                } else if args.diff {
+                    "/snapshot/diff"
+                } else if args.filters.active() || args.max_chars.is_some() {
+                    "/snapshot/locate"
+                } else if args.viewport || args.controls {
+                    "/snapshot/controls"
+                } else {
+                    "/snapshot"
+                },
+                Some(locate::merge(
+                    &args.filters,
+                    json!({
+                        "max_chars": args.max_chars,
+                        "compact": args.compact,
+                        "switch_tab_id": args.tab,
+                        "browser": args.browser,
+                        "profile": args.profile,
+                        "offset": args.offset,
+                        "limit": args.limit,
+                        "details": args.details,
+                        "controls": args.controls,
+                        "viewport": args.viewport,
+                        "diff": args.diff,
+                        "fresh": args.fresh,
+                        "ax_cache_ms": args.ax_cache_ms,
+                        "frame": args.frame,
+                        "timeout": args.timeout,
+                    }),
+                )),
+                args.timeout,
+            )?;
+            if let Some(max) = args.max_chars.filter(|_| response["ok"] == true) {
+                print!("{}", locate::bounded(response, args.compact, max)?);
+            } else if args.compact && response["ok"] == true {
+                print!("{}", compact_snapshot(&response["result"]));
+            } else {
+                print_json(response);
+            }
+            Ok(())
         }
-        CommandKind::Fill(args) => run_fill_command(args),
+        CommandKind::Click(args) => {
+            let ClickArgs {
+                compact,
+                locator,
+                target_args,
+                wait_response,
+                expect_text,
+                expect_json,
+                wait_url,
+                wait_new_tab,
+            } = args;
+            let expect_json = expect_json.as_deref().map(parse_expect_json).transpose()?;
+            if expect_json.is_some()
+                && wait_response
+                    .as_deref()
+                    .is_none_or(|value| value.trim().is_empty())
+            {
+                return Err(anyhow!("--expect-json 需要与 --wait-response 一起使用"));
+            }
+            if wait_url
+                .as_deref()
+                .is_some_and(|value| value.trim().is_empty())
+            {
+                return Err(anyhow!("--wait-url 不能为空"));
+            }
+            let response = run_target_command(
+                "/click",
+                TARGET_MONITOR_STAGES,
+                target_args,
+                server::ClickChecks {
+                    wait_response,
+                    expect_text,
+                    expect_json,
+                    wait_url,
+                    wait_new_tab,
+                },
+                locator,
+            )?;
+            workflow::report(task.as_mut(), response, "click", compact)
+        }
+        CommandKind::MouseClick(args) => {
+            print_json(run_target_command(
+                "/mouse-click",
+                MOUSE_CLICK_MONITOR_STAGES,
+                args,
+                Default::default(),
+                Default::default(),
+            )?);
+            Ok(())
+        }
+        CommandKind::Fill(mut args) => {
+            if args.locator.filters.has_target() && !args.clear && args.value.is_none() {
+                args.value = args.target.take();
+            }
+            let eligible = !args.append && !args.clear && args.value.is_some();
+            let compact = args.compact;
+            workflow::report(
+                task.as_mut().filter(|_| eligible),
+                run_fill_command(args)?,
+                "fill",
+                compact,
+            )
+        }
         CommandKind::SendKeys(args) => run_send_keys_command(args),
         CommandKind::Screenshot(args) => run_screenshot_command(args),
         CommandKind::SavePdf(args) => run_save_pdf_command(args),
@@ -611,7 +1019,7 @@ pub fn run() -> Result<()> {
             ensure_server()?;
             let cwd = env::current_dir().context("无法读取当前工作目录")?;
             let request_timeout = (args.timeout + 20.0).max(30.0);
-            print_json(request(
+            let mut response = request(
                 "POST",
                 "/open",
                 Some(json!({
@@ -629,21 +1037,30 @@ pub fn run() -> Result<()> {
                     "readiness_timeout": args.timeout,
                 })),
                 request_timeout,
-            )?);
+            )?;
+            if let Some(scope) = &mut task {
+                scope.opened(&mut response)?;
+            }
+            print_json(response);
             Ok(())
         }
         CommandKind::Close(args) => {
             ensure_server()?;
-            print_json(request(
+            let mut response = request(
                 "POST",
                 "/close",
                 Some(
                     json!({ "tab_id": args.tab, "browser": args.browser, "profile": args.profile }),
                 ),
                 args.timeout,
-            )?);
+            )?;
+            if let Some(scope) = &mut task {
+                scope.closed(&args.tab, &mut response)?;
+            }
+            print_json(response);
             Ok(())
         }
+        CommandKind::Capabilities => unreachable!("能力查询已处理"),
         CommandKind::Status => {
             print_json(status_value()?);
             Ok(())
@@ -688,6 +1105,27 @@ pub fn run() -> Result<()> {
     }
 }
 
+fn capabilities_value() -> Value {
+    let aliases: serde_json::Map<String, Value> = args::LONG_ALIASES
+        .iter()
+        .map(|(name, aliases)| (name.to_string(), json!(aliases)))
+        .collect();
+    json!({
+        "ok": true,
+        "name": "agent-browser-cli",
+        "version": env!("CARGO_PKG_VERSION"),
+        "build": option_env!("GITHUB_SHA").and_then(|sha| sha.get(..7)).unwrap_or("local"),
+        "alias_scopes": {"text":"scan","script-file":"exec"},
+        "commands": <Cli as clap::CommandFactory>::command().get_subcommands().map(|cmd|cmd.get_name()).collect::<Vec<_>>(),
+        "features": ["exec-stdin", "leading-options", "multi-tab", "frames", "parallel-scan"],
+        "limits": {
+            "exec_stdin_bytes": args::EXEC_STDIN_MAX_BYTES,
+            "expect_json_bytes": MAX_EXPECT_JSON_BYTES,
+        },
+        "aliases": Value::Object(aliases),
+    })
+}
+
 fn query_escape(input: &str) -> String {
     input
         .bytes()
@@ -699,12 +1137,16 @@ fn query_escape(input: &str) -> String {
 }
 
 fn request(method: &str, path: &str, payload: Option<Value>, timeout_secs: f64) -> Result<Value> {
-    let client = Client::builder()
-        .timeout(Duration::from_secs_f64(timeout_secs.max(0.1)))
-        .build()?;
+    // 同一次 CLI 调用共享 loopback 连接，健康检查和实际命令各自保留超时。
+    static CLIENT: std::sync::OnceLock<Client> = std::sync::OnceLock::new();
+    if CLIENT.get().is_none() {
+        let _ = CLIENT.set(Client::builder().no_proxy().build()?);
+    }
+    let client = CLIENT.get().expect("已初始化本地 HTTP 客户端");
     let url = format!("http://{HOST}:{PORT}{path}");
     let token = config::load_api_token()?;
     let with_token = |request: reqwest::blocking::RequestBuilder| {
+        let request = request.timeout(Duration::from_secs_f64(timeout_secs.max(0.1)));
         if let Some(token) = token.as_deref() {
             request.header(config::API_TOKEN_HEADER, token)
         } else {
@@ -735,9 +1177,6 @@ fn health_running() -> bool {
 }
 
 fn ensure_api_access() -> Result<()> {
-    if health_running() {
-        return Ok(());
-    }
     let response = request("GET", "/health", None, 2.0);
     match response {
         Ok(value) => {
@@ -770,8 +1209,8 @@ fn ensure_api_access() -> Result<()> {
 }
 
 fn ensure_server() -> Result<()> {
-    if is_server_alive() {
-        return ensure_api_access();
+    if health_running() {
+        return Ok(());
     }
     let lock_path = project_dir().join(".agent-browser-cli.lock");
     let lock = OpenOptions::new()
@@ -876,6 +1315,64 @@ fn project_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+fn compact_snapshot(result: &Value) -> String {
+    fn render(nodes: &Value, depth: usize, out: &mut String) {
+        let Some(rows) = nodes.as_array() else { return };
+        for row in rows {
+            out.push_str(&"  ".repeat(depth));
+            if let Some(id) = row["ref"].as_str() {
+                out.push_str(id);
+                out.push(' ');
+            }
+            out.push_str(row["role"].as_str().unwrap_or("node"));
+            if let Some(name) = row.get("name") {
+                out.push_str(&format!(" {name}"));
+            }
+            if let Some(fields) = row.as_object() {
+                for (key, value) in fields {
+                    if !matches!(key.as_str(), "ref" | "role" | "name" | "children") {
+                        out.push_str(&format!(" {key}={value}"));
+                    }
+                }
+            }
+            out.push('\n');
+            render(&row["children"], depth + 1, out);
+        }
+    }
+    if result["delta"]["reset"] == false {
+        let mut out = String::new();
+        if let Some(removed) = result["delta"]["removed"].as_array() {
+            for id in removed.iter().filter_map(Value::as_str) {
+                out.push_str(&format!("- {id}\n"));
+            }
+        }
+        render(&result["tree"], 0, &mut out);
+        if out.is_empty() {
+            return "unchanged\n".into();
+        }
+        return out;
+    }
+    let mut out = format!(
+        "tab {} {} {}\n",
+        result["tab_id"],
+        result["title"],
+        result["scope"].as_str().unwrap_or("ax")
+    );
+    if result["delta"]["reset"] == true {
+        out.push_str("baseline\n");
+    }
+    if let Some(name) = result["saved_locator"].as_str() {
+        out.push_str(&format!("saved locator={name}\n"));
+    }
+    render(&result["tree"], 0, &mut out);
+    if let Some(next) = result["pagination"]["next_offset"].as_u64() {
+        if let Some(total) = result["pagination"]["total_operable"].as_u64() {
+            out.push_str(&format!("剩余 {} 项 ", total.saturating_sub(next)));
+        }
+        out.push_str(&format!("... --offset {next}\n"));
+    }
+    out
+}
 fn print_json(value: Value) {
     println!(
         "{}",
@@ -1333,7 +1830,7 @@ fn resolve_skill_source() -> Result<PathBuf> {
     if let Some(package_dir) = env::var_os("AGENT_BROWSER_CLI_PACKAGE_DIR") {
         candidates.push(PathBuf::from(package_dir).join("skills/agent-browser-cli"));
     }
-    if let Ok(exe) = env::current_exe() {
+    if let Ok(exe) = env::current_exe().and_then(|path| path.canonicalize()) {
         for ancestor in exe.ancestors().take(6) {
             candidates.push(ancestor.join("skills/agent-browser-cli"));
         }
@@ -1459,53 +1956,106 @@ fn run_profile_label_command(args: ProfileLabelCommand) -> Result<()> {
     Ok(())
 }
 
-fn run_target_command(path: &str, monitor_stages: f64, args: TargetCommandArgs) -> Result<()> {
-    ensure_server()?;
-    print_json(request(
-        "POST",
-        path,
-        Some(json!({
-            "target": args.target,
-            "switch_tab_id": args.tab,
-            "browser": args.browser,
-            "profile": args.profile,
-            "monitor": args.monitor,
-            "wait_js": args.wait_js,
-            "wait_timeout": args.wait_timeout,
-            "wait_interval": args.wait_interval,
-            "timeout": args.timeout,
-        })),
-        request_wait_secs(
-            args.timeout,
-            if args.monitor { monitor_stages } else { 1.0 },
-            args.wait_timeout,
-        ),
-    )?);
-    Ok(())
+fn parse_expect_json(raw: &str) -> Result<Value> {
+    let value: Value =
+        serde_json::from_str(raw).map_err(|err| anyhow!("--expect-json 不是合法 JSON: {err}"))?;
+    if !value.is_object() {
+        return Err(anyhow!("--expect-json 必须是 JSON 对象"));
+    }
+    let size = serde_json::to_vec(&value)?.len();
+    if size > MAX_EXPECT_JSON_BYTES {
+        return Err(anyhow!(
+            "--expect-json 超过大小限制（最多 {MAX_EXPECT_JSON_BYTES} 字节）"
+        ));
+    }
+    Ok(value)
 }
 
-fn run_fill_command(args: FillCommandArgs) -> Result<()> {
+fn run_target_command(
+    path: &str,
+    monitor_stages: f64,
+    args: TargetCommandArgs,
+    checks: server::ClickChecks,
+    locator: server::locator::Options,
+) -> Result<Value> {
+    let verify = checks.has_checks();
+    let server::ClickChecks {
+        wait_response,
+        expect_text,
+        expect_json,
+        wait_url,
+        wait_new_tab,
+    } = checks;
+    let path = locate::action_path(path, &args.target, &locator)?;
+    // 独立路由让旧 daemon 明确拒绝请求，避免忽略校验后直接点击。
+    let path = if verify { "/click/verify" } else { path };
+    ensure_server()?;
+    request(
+        "POST",
+        path,
+        Some(locate::merge(
+            &locator,
+            json!({
+                "wait_response": wait_response,
+                "expect_text": expect_text,
+                "expect_json": expect_json,
+                "wait_url": wait_url,
+                "wait_new_tab": wait_new_tab,
+                "target": args.target,
+                "switch_tab_id": args.tab,
+                "browser": args.browser,
+                "profile": args.profile,
+                "monitor": args.monitor,
+                "wait_js": args.wait_js,
+                "wait_timeout": args.wait_timeout,
+                "wait_interval": args.wait_interval,
+                "timeout": args.timeout,
+            }),
+        )),
+        request_wait_secs(
+            args.timeout,
+            if args.monitor || verify {
+                monitor_stages
+            } else {
+                1.0
+            },
+            args.wait_timeout
+                * if verify && args.wait_js.is_some() {
+                    2.0
+                } else {
+                    1.0
+                },
+        ),
+    )
+}
+
+fn run_fill_command(args: FillCommandArgs) -> Result<Value> {
+    let target = args.target.unwrap_or_default();
+    let path = locate::action_path("/fill", &target, &args.locator)?;
     ensure_server()?;
     let has_value = args.value.is_some();
     let value = args.value.unwrap_or_default();
-    print_json(request(
+    request(
         "POST",
-        "/fill",
-        Some(json!({
-            "target": args.target,
-            "value": value,
-            "has_value": has_value,
-            "switch_tab_id": args.tab,
-            "browser": args.browser,
-            "profile": args.profile,
-            "append": args.append,
-            "clear": args.clear,
-            "monitor": args.monitor,
-            "wait_js": args.wait_js,
-            "wait_timeout": args.wait_timeout,
-            "wait_interval": args.wait_interval,
-            "timeout": args.timeout,
-        })),
+        path,
+        Some(locate::merge(
+            &args.locator,
+            json!({
+                "target": target,
+                "value": value,
+                "has_value": has_value,
+                "switch_tab_id": args.tab,
+                "browser": args.browser,
+                "profile": args.profile,
+                "append": args.append,
+                "clear": args.clear,
+                "monitor": args.monitor,
+                "wait_js": args.wait_js,
+                "wait_timeout": args.wait_timeout,
+                "wait_interval": args.wait_interval,
+                "timeout": args.timeout,
+            }),
+        )),
         request_wait_secs(
             args.timeout,
             if args.monitor {
@@ -1515,8 +2065,7 @@ fn run_fill_command(args: FillCommandArgs) -> Result<()> {
             },
             args.wait_timeout,
         ),
-    )?);
-    Ok(())
+    )
 }
 
 fn run_send_keys_command(args: SendKeysCommandArgs) -> Result<()> {
@@ -1692,6 +2241,75 @@ fn run_save_pdf_command(args: SavePdfArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_snapshot_keeps_state_and_escapes_untrusted_labels() {
+        let text = compact_snapshot(&json!({"tab_id":"7","title":"测试","scope":"viewport",
+            "tree":[{"role":"button","ref":"@e1","name":"查询\n@e2","disabled":true}],
+            "pagination":{"next_offset":3}}));
+        assert!(text.contains(r#"@e1 button "查询\n@e2" disabled=true"#));
+        assert!(text.ends_with("... --offset 3\n"));
+        let page = compact_snapshot(
+            &json!({"tree":[],"pagination":{"next_offset":20,"total_operable":22}}),
+        );
+        assert!(page.ends_with("剩余 2 项 ... --offset 20\n"));
+    }
+
+    #[test]
+    fn wait_and_click_verification_flags() {
+        for flag in [
+            "--selector",
+            "--text",
+            "--change",
+            "--url",
+            "--response",
+            "--js",
+        ] {
+            Cli::try_parse_from(["cli", "wait", flag, "#ready", "--timeout", "2"]).unwrap();
+        }
+        Cli::try_parse_from([
+            "cli",
+            "click",
+            "#save",
+            "--ensure",
+            "--wait-response",
+            "/save",
+            "--expect-text",
+            "完成",
+        ])
+        .unwrap();
+        Cli::try_parse_from([
+            "cli",
+            "click",
+            "#save",
+            "--wait-response",
+            "/save",
+            "--expect-json",
+            r#"{"ok":true}"#,
+            "--wait-url",
+            "/done",
+            "--wait-new-tab",
+        ])
+        .unwrap();
+        assert!(parse_expect_json(r#"{"ok":true}"#).unwrap().is_object());
+        assert!(parse_expect_json("[]").is_err());
+        assert!(parse_expect_json("not json").is_err());
+        assert!(parse_expect_json(&format!("{{\"x\":\"{}\"}}", "a".repeat(70 * 1024))).is_err());
+        assert!(
+            Cli::try_parse_from(["cli", "mouse-click", "#save", "--expect-text", "x"]).is_err()
+        );
+    }
+
+    #[test]
+    fn fast_modes_reject_incompatible_flags() {
+        for args in [
+            ["cli", "snapshot", "--viewport", "--details"],
+            ["cli", "exec", "--fast", "--monitor"],
+            ["cli", "snapshot", "--controls", "--viewport"],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err());
+        }
+    }
 
     #[test]
     fn client_wait_covers_monitor_stages() {

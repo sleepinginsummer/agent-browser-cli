@@ -35,7 +35,7 @@ This project is not Selenium or Playwright. It is better suited for helping agen
 
 ## Acknowledgements
 
-The browser control capability in this project was extracted and adapted from the Web toolchain in [GenericAgent](https://github.com/lsdefine/GenericAgent), including ideas and implementation around `TMWebDriver`, `simphtml`, and the `tmwd_cdp_bridge` extension.
+The browser control capability in this project was extracted and adapted from the Web toolchain in [GenericAgent](https://github.com/lsdefine/GenericAgent), including ideas and implementation around `TMWebDriver`, `simphtml`, and the browser bridge extension.
 
 Thanks to the GenericAgent project for the browser bridge, page simplification, CDP control, and practical SOPs. This repository reorganizes and enhances that work for standalone usage and CLI invocation.
 
@@ -92,7 +92,7 @@ Please read https://github.com/sleepinginsummer/agent-browser-cli/blob/main/AI_I
 .
 ├── Cargo.toml                    # Rust crate config
 ├── src/                          # Rust CLI / daemon / bridge
-├── assets/tmwd_cdp_bridge/       # Chrome MV3 extension
+├── assets/browser_bridge/        # Chrome MV3 extension
 ├── assets/simphtml_opt.js        # Page simplification script
 ├── assets/simphtml_find_list.js  # List detection script
 ├── npm/                          # npm launcher scripts
@@ -122,12 +122,12 @@ Recommended: [install the extension from the Chrome Web Store](https://chrome.go
 
 Alternatively, install it manually:
 
-1. Download `chrome-extensions.zip` from the [latest Release](https://github.com/sleepinginsummer/agent-browser-cli/releases/latest), extract it, open `chrome://extensions` in Chrome, enable `Developer mode`, click `Load unpacked`, and select the extracted `tmwd_cdp_bridge` directory.
+1. Download `chrome-extensions.zip` from the [latest Release](https://github.com/sleepinginsummer/agent-browser-cli/releases/latest), extract it into `browser_bridge`, open `chrome://extensions` in Chrome, enable `Developer mode`, click `Load unpacked`, and select the directory containing `manifest.json`.
 
 2. When building from local source, you can also load this extension directory directly:
 
 ```text
-assets/tmwd_cdp_bridge
+assets/browser_bridge
 ```
 
 3. Chrome needs at least one normal web page tab open. Do not leave it only on `about:blank` or `chrome://` pages.
@@ -170,6 +170,23 @@ The Chrome extension popup can also update the extension port and reconnect imme
 
 The extension no longer rewrites page `alert` / `confirm` / `prompt` globally. Native dialogs are suppressed only while a CLI page script command is running, then restored after the command finishes.
 
+## Low-latency operations
+
+Named options can precede the command, appear between subcommands, or follow positional arguments. Keep positional arguments in order. Use `--` for literal arguments. For example, `agent-browser-cli --tab 12 exec 'return document.title'` and `agent-browser-cli network --tab 12 list` both select tab 12.
+
+Use `--version` and `capabilities` to check the local CLI offline. Extension support is checked separately. `exec --stdin` reads up to 1 MiB of UTF-8 and conflicts with a positional script or `--file`. Use `click --compact` or `fill --compact` for shorter success output.
+
+Use `snapshot --viewport --compact` for common controls whose rectangles intersect the viewport, or `snapshot --controls --compact` to include offscreen controls. These modes cover the main document and cache references for the returned page only. Use the standard snapshot for accessibility semantics and details. Use `scan` for article text.
+
+`exec --fast --compact 'return document.title'` runs an async function body over CDP. Explicitly return JSON-compatible values. Use regular exec for dialog suppression, new tab tracking, extension JSON, monitoring and wait conditions.
+
+Use [batch and waits](docs/actions.md) to combine actions, checks, and extraction on one tab. Use [locators](docs/locators.md) for semantic targeting and [tasks and workflows](docs/workflows.md) for multiple tabs and explicit recording. These guides are in Chinese. A failed batch stops without rollback. Give writes a unique `--request-id` and check `result ID` with the same task after disconnection. Receipts last ten minutes in memory. Verify the page before retrying an unknown outcome.
+
+`snapshot --diff --compact` compares controls with the previous snapshot of the same scope and page. An unchanged page returns `unchanged`. Navigation, reordering, and scope changes may reset the baseline. The updated extension can reuse AX data for up to two seconds. Inspect `cache_hit` or force collection with `snapshot --fresh`. Use `frames` and `snapshot --frame all` to inspect accessible frames. A new snapshot of a frame invalidates its previous `@f` references.
+
+For static pages, set `snapshot --ax-cache-ms 15000` on each read to extend the default two-second reuse window (maximum 30 seconds). Frame actions support `--ensure` within the frame. Verify the result with `wait --frame 4 --text Done`. Combine `--wait-response /api/save` with `--expect-json '{"success":true}'` for business checks. Reload the extension and approve the new `webNavigation` permission for source attribution with `click --wait-new-tab`. Use the returned session key to target the new tab.
+
+Unix npm installs try to launch Rust directly. Windows and script-disabled installs retain the JS launcher. Both require a platform binary. PNG optimization on macOS and Linux saves bytes only after pixel verification. Pixel dimensions and typical image token counts stay the same.
 ## Quick Check
 
 ```bash
@@ -250,7 +267,7 @@ AI one-line update:
 Please read https://github.com/sleepinginsummer/agent-browser-cli/blob/main/AI_INSTALL.md, follow the instructions to update the CLI, download the extension zip again to the user-specified location, ask the user to manually load the Chrome extension, and update the related SKILL.md.
 ```
 
-If the Chrome extension has updates, download the zip again, overwrite the existing files, and reload the `assets/tmwd_cdp_bridge` extension in `chrome://extensions`.
+To upgrade, extract the new ZIP into the existing extension directory and reload it in `chrome://extensions`. If the old source directory no longer exists, load `assets/browser_bridge` and keep only one copy enabled.
 
 ## Uninstall
 
@@ -268,7 +285,7 @@ rm -f .agent-browser-cli.log .agent-browser-cli.lock
 rm -rf ~/.agents/skills/agent-browser-cli
 ```
 
-Finally, remove the `TMWD CDP Bridge` extension from Chrome's extension management page, or remove the loaded `assets/tmwd_cdp_bridge` extension configuration.
+Finally, remove the `Agent Browser CLI Bridge` extension from Chrome's extension management page, or remove the loaded `assets/browser_bridge` extension configuration.
 
 ## Friendly Links
 

@@ -8,7 +8,7 @@
 要求：
 1. 优先使用 npm 安装：npm install -g @sleepinsummer/agent-browser-cli。
 2. 先询问我希望把 Chrome 扩展解压到哪个本地目录。
-3. 从 GitHub 最新 Release 下载 `chrome-extensions.zip`，解压到我指定的目录，并指导我在 Chrome 中加载解压后的 `tmwd_cdp_bridge` 扩展目录。
+3. 从 GitHub 最新 Release 下载 `chrome-extensions.zip`，解压到我指定的目录，并指导我在 Chrome 中加载解压后的 `browser_bridge` 扩展目录。
 4. 如果之前已经加载过扩展，必须在 chrome://extensions 里重新加载该扩展，确保最新 `config.js`、`content.js` 和 `background.js` 生效。
 5. skill 从 npm 包内置的 `skills/agent-browser-cli` 复制安装，不需要从 GitHub 下载 SKILL.md；先执行 `agent-browser-cli install-skill --dry-run` 展示安装计划，向我确认后再执行 `agent-browser-cli install-skill`。
 6. 执行 agent-browser-cli status、doctor、tabs、open 验证可用。
@@ -61,20 +61,20 @@ cargo build --release
 请告诉我 Chrome 扩展希望解压到哪个目录，例如 ~/agent-browser-cli-extension。
 ```
 
-然后下载最新 Release 中的 `chrome-extensions.zip` 并解压到该目录。zip 解压后内部目录仍是 `tmwd_cdp_bridge`：
+将 `chrome-extensions.zip` 解压到 `browser_bridge` 子目录。发布包的根目录直接包含 `manifest.json`。
 
 ```bash
 EXT_PARENT="$HOME/agent-browser-cli-extension"
 mkdir -p "$EXT_PARENT"
 ZIP_URL="$(curl -fsSL https://api.github.com/repos/sleepinginsummer/agent-browser-cli/releases/latest | grep -o '"browser_download_url": "[^"]*chrome-extensions.zip"' | head -n 1 | cut -d '"' -f 4)"
 curl -fL "$ZIP_URL" -o "$EXT_PARENT/chrome-extensions.zip"
-unzip -o "$EXT_PARENT/chrome-extensions.zip" -d "$EXT_PARENT"
+unzip -o "$EXT_PARENT/chrome-extensions.zip" -d "$EXT_PARENT/browser_bridge"
 ```
 
 解压后扩展目录应为：
 
 ```text
-$EXT_PARENT/tmwd_cdp_bridge
+$EXT_PARENT/browser_bridge
 ```
 
 在 Chrome 打开：
@@ -86,10 +86,10 @@ chrome://extensions
 开启“开发者模式”，加载已解压扩展目录：
 
 ```text
-$EXT_PARENT/tmwd_cdp_bridge
+$EXT_PARENT/browser_bridge
 ```
 
-如果之前已经安装过旧版 GenericAgent 的 `tmwd_cdp_bridge` 扩展，可以继续使用同协议旧扩展；但建议加载最新 Release 解压出来的 `tmwd_cdp_bridge` 并点击“重新加载”。
+升级时，将新版 ZIP 解压到原来加载的目录，在 `chrome://extensions` 重新加载扩展。直接从仓库加载的用户若旧路径已不存在，请改选 `assets/browser_bridge`，避免同时启用两份扩展。
 
 当前扩展配置应包含：
 

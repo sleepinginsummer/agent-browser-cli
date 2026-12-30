@@ -46,8 +46,12 @@ struct WsBinding {
 }
 
 #[derive(Clone)]
+
 pub struct AppState {
     driver: Arc<Mutex<DriverState>>,
+    receipts: Arc<Mutex<receipts::Registry>>,
+    ax_cache: Arc<Mutex<ax::Cache>>,
+    locators: Arc<Mutex<locator::Registry>>,
     started_at: SystemTime,
     last_activity: Arc<Mutex<Instant>>,
     shutdown: mpsc::UnboundedSender<()>,
@@ -117,8 +121,24 @@ struct CloseRequest {
     profile: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+pub(crate) mod locator;
+
+#[derive(Debug, Clone, Deserialize)]
 struct SnapshotRequest {
+    #[serde(default)]
+    diff: bool,
+    #[serde(default)]
+    fresh: bool,
+    ax_cache_ms: Option<u32>,
+    #[serde(flatten)]
+    filters: locator::Filters,
+    #[serde(default)]
+    find: bool,
+    query: Option<String>,
+    save_locator: Option<String>,
+    max_chars: Option<usize>,
+    #[serde(default)]
+    compact: bool,
     switch_tab_id: Option<String>,
     browser: Option<String>,
     profile: Option<String>,
@@ -128,12 +148,24 @@ struct SnapshotRequest {
     limit: usize,
     #[serde(default)]
     details: bool,
+    #[serde(default)]
+    controls: bool,
+    #[serde(default)]
+    viewport: bool,
     #[serde(default = "default_high_level_timeout")]
     timeout: f64,
 }
 
 #[derive(Debug, Deserialize)]
 struct TargetActionRequest {
+    #[serde(flatten)]
+    locator: locator::Options,
+    wait_response: Option<String>,
+    expect_text: Option<String>,
+    expect_json: Option<Value>,
+    wait_url: Option<String>,
+    #[serde(default)]
+    wait_new_tab: bool,
     target: String,
     switch_tab_id: Option<String>,
     browser: Option<String>,
@@ -151,6 +183,8 @@ struct TargetActionRequest {
 
 #[derive(Debug, Deserialize)]
 struct FillRequest {
+    #[serde(flatten)]
+    locator: locator::Options,
     target: String,
     #[serde(default)]
     value: String,
@@ -377,6 +411,9 @@ pub async fn run_daemon() -> Result<()> {
     let (shutdown_tx, mut shutdown_rx) = mpsc::unbounded_channel::<()>();
     let state = AppState {
         driver: Arc::new(Mutex::new(DriverState::default())),
+        receipts: Default::default(),
+        ax_cache: Default::default(),
+        locators: Default::default(),
         started_at: SystemTime::now(),
         last_activity: Arc::new(Mutex::new(Instant::now())),
         shutdown: shutdown_tx,
@@ -436,8 +473,22 @@ fn build_api_router(state: AppState) -> Router {
         .route("/exec", post(exec))
         .route("/open", post(open_tab))
         .route("/close", post(close))
+        .route("/batch", post(batch_actions))
+        .route("/batch/tracked", post(receipts::submit))
+        .route("/batch/result", post(receipts::query))
+        .route("/wait", post(actions::wait))
         .route("/snapshot", post(snapshot))
+        .route("/snapshot/controls", post(snapshot))
+        .route("/snapshot/diff", post(snapshot))
+        .route("/frames", post(frames::read))
+        .route("/frames/wait", post(frames::wait))
+        .route("/snapshot/locate", post(snapshot))
+        .route("/find", post(locator::find))
+        .route("/locator/click", post(click))
+        .route("/locator/fill", post(fill))
+        .route("/eval", post(eval_page))
         .route("/click", post(click))
+        .route("/click/verify", post(click))
         .route("/fill", post(fill))
         .route("/send-keys", post(send_keys))
         .route("/mouse-click", post(mouse_click))
@@ -629,7 +680,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
                         )
                         .await
                     }
-                    Err(err) => eprintln!("WebSocket 消息解析失败: {err}: {text}"),
+                    Err(err) => eprintln!("WebSocket 消息解析失败: {err}，长度 {} 字节",text.len()),
                 }
             }
         }
@@ -705,13 +756,24 @@ async fn handle_ws_message(
                     crate::protocol::make_session_key(&browser_id, &profile_id, &tab_id)
                 })
                 .collect();
+            let mut closed = Vec::new();
             for session in driver.sessions.values_mut() {
                 if session.info.tab_type == "ext_ws"
                     && session.browser_id == browser_id
                     && session.profile_id == profile_id
                     && !current.contains(&session.session_key)
                 {
+                    if session.disconnected_at.is_none() {
+                        closed.push(session.session_key.clone());
+                    }
                     session.disconnected_at = Some(Instant::now());
+                }
+            }
+            if !closed.is_empty() {
+                let mut locators = state.locators.lock().await;
+                for key in closed {
+                    driver.snapshots.remove(&key);
+                    locators.remove_session(&key);
                 }
             }
             for tab in tabs {
@@ -1519,6 +1581,7 @@ async fn close(State(state): State<AppState>, Json(req): Json<CloseRequest>) -> 
         let mut driver = state.driver.lock().await;
         driver.sessions.remove(&session_key);
         driver.snapshots.remove(&session_key);
+        state.locators.lock().await.remove_session(&session_key);
         driver
             .active_exec_sessions
             .retain(|_, active_session_key| active_session_key != &session_key);
@@ -1862,7 +1925,8 @@ async fn scan_page(
 ) -> Result<Value> {
     let explicit =
         selector.tab_id.is_some() || selector.browser.is_some() || selector.profile.is_some();
-    let tabs = active_tabs(state, true).await;
+    let mut tabs = active_tabs(state, true).await;
+    let single = selector.tab_id.is_some();
     if tabs.is_empty() {
         return Ok(
             json!({ "status": "error", "msg": "没有可用的浏览器标签页，查L3记忆分析原因。" }),
@@ -1877,6 +1941,10 @@ async fn scan_page(
         state.driver.lock().await.default_session_key = Some(key.clone());
         key
     };
+    // 指定标签时只返回该会话的元信息，避免把其他页面标题和 URL 发送给调用方。
+    if single {
+        tabs.retain(|t| t.session_key == session_key);
+    }
     let mut result = json!({
         "status": "success",
         "metadata": {
@@ -2273,11 +2341,25 @@ struct AxValue {
 async fn snapshot(State(state): State<AppState>, Json(req): Json<SnapshotRequest>) -> Json<Value> {
     touch(&state).await;
     Json(match snapshot_page(&state, req).await {
-        Ok(value) => json!({ "ok": true, "result": value }),
+        Ok(value) => {
+            let mut response = json!({"ok":true});
+            response["result"] = value;
+            response
+        }
         Err(err) => json!({ "ok": false, "error": err.to_string() }),
     })
 }
 
+// 只有点击已返回成功、后续校验失败时才声明已执行。未知状态不推断可重试。
+fn action_failure(err: anyhow::Error) -> Value {
+    let mut result = json!({"ok":false,"error":err.to_string()});
+    if err.is::<actions::ClickVerificationError>() {
+        result["error_code"] = json!("CLICK_VERIFICATION_FAILED");
+        result["executed"] = json!(true);
+        result["retryable"] = json!(false);
+    }
+    result
+}
 async fn click(State(state): State<AppState>, Json(req): Json<TargetActionRequest>) -> Json<Value> {
     touch(&state).await;
     let options = OperationOptions {
@@ -2291,15 +2373,16 @@ async fn click(State(state): State<AppState>, Json(req): Json<TargetActionReques
         match run_target_operation(
             &state,
             OperationKind::Click,
+            req.locator,
             SessionSelector::new(req.switch_tab_id, req.browser, req.profile),
             &req.target,
-            None,
+            Some(json!({"wait_response":req.wait_response,"expect_text":req.expect_text,"expect_json":req.expect_json,"wait_url":req.wait_url,"wait_new_tab":req.wait_new_tab})),
             options,
         )
         .await
         {
             Ok(value) => json!({ "ok": true, "result": value }),
-            Err(err) => json!({ "ok": false, "error": err.to_string() }),
+            Err(err) => action_failure(err),
         },
     )
 }
@@ -2330,6 +2413,7 @@ async fn fill(State(state): State<AppState>, Json(req): Json<FillRequest>) -> Js
         match run_target_operation(
             &state,
             OperationKind::Fill,
+            req.locator,
             SessionSelector::new(req.switch_tab_id, req.browser, req.profile),
             &req.target,
             Some(payload),
@@ -2359,6 +2443,7 @@ async fn mouse_click(
         match run_target_operation(
             &state,
             OperationKind::MouseClick,
+            locator::Options::default(),
             SessionSelector::new(req.switch_tab_id, req.browser, req.profile),
             &req.target,
             None,
@@ -2397,11 +2482,401 @@ async fn send_keys(State(state): State<AppState>, Json(req): Json<SendKeysReques
     )
 }
 
+pub(crate) mod delta;
+mod frames;
+
+async fn evaluate_value(
+    state: &AppState,
+    key: &str,
+    expression: &str,
+    timeout: Duration,
+) -> Result<Value> {
+    evaluate_with_gesture(state, key, expression, timeout, false).await
+}
+
+async fn evaluate_with_gesture(
+    state: &AppState,
+    key: &str,
+    expression: &str,
+    timeout: Duration,
+    user_gesture: bool,
+) -> Result<Value> {
+    let reply = cdp_call(
+        state,
+        key,
+        "Runtime.evaluate",
+        json!({
+            "expression": expression, "returnByValue": true, "awaitPromise": true,
+            "userGesture":user_gesture,
+            "timeout": timeout.as_secs_f64() * 1000.0
+        }),
+        timeout,
+    )
+    .await?;
+    if !reply.ok {
+        return Err(anyhow!(
+            "{}",
+            reply
+                .error
+                .unwrap_or_else(|| "Runtime.evaluate failed".into())
+        ));
+    }
+    evaluation_value(reply.data.ok_or_else(|| anyhow!("CDP 缺少返回值"))?)
+}
+
+fn evaluation_value(mut data: Value) -> Result<Value> {
+    check_evaluation(&data)?;
+    // 后台页超时等情况下扩展可能返回非对象，不能用可变索引触发 panic。
+    let result = data
+        .get_mut("result")
+        .ok_or_else(|| anyhow!("Runtime.evaluate 返回格式异常，执行状态未知，请先核实页面"))?;
+    if result["type"] == "undefined" {
+        return Ok(Value::Null);
+    }
+    result
+        .get_mut("value")
+        .map(Value::take)
+        .ok_or_else(|| anyhow!("请返回可 JSON 序列化的值"))
+}
+
+fn check_evaluation(data: &Value) -> Result<()> {
+    if let Some(err) = data.get("exceptionDetails") {
+        return Err(anyhow!(
+            "{}",
+            err.pointer("/exception/description")
+                .or_else(|| err.get("text"))
+                .and_then(Value::as_str)
+                .unwrap_or("页面脚本执行失败")
+        ));
+    }
+    Ok(())
+}
+
+// 独立路由避免旧 daemon 忽略参数，误用普通 exec 重放有副作用的脚本。
+async fn eval_page(State(state): State<AppState>, Json(req): Json<ExecRequest>) -> Json<Value> {
+    touch(&state).await;
+    let result: Result<Value> = async {
+        let key = select_tab(&state, SessionSelector::new(req.switch_tab_id, req.browser, req.profile)).await?;
+        let timeout = Duration::from_secs_f64(req.timeout.max(0.1));
+        let expression = format!("(async () => {{\n{}\n}})()", req.script);
+        let value = evaluate_value(&state, &key, &expression, timeout).await?;
+        Ok(json!({"status":"success","js_return":value,"tab_id":session_tab_id(&state,&key).await?,"session_key":key}))
+    }.await;
+    Json(match result {
+        Ok(value) => json!({"ok":true,"result":value}),
+        Err(error) => json!({"ok":false,"error":error.to_string()}),
+    })
+}
+
+#[derive(Deserialize)]
+struct ControlPage {
+    url: String,
+    #[serde(default)]
+    document: Value,
+    #[serde(default)]
+    version: Option<String>,
+    total: usize,
+    rows: Vec<Value>,
+}
+
+fn deep_control_items(data: &Value) -> Result<&Vec<Value>> {
+    check_evaluation(data)?;
+    data.pointer("/result/deepSerializedValue/value")
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow!("浏览器未返回深度序列化节点，请使用普通 snapshot"))
+}
+
+fn decode_control_item(
+    data: &Value,
+    offset: usize,
+) -> Result<(ControlPage, HashMap<String, ElementRef>)> {
+    let items = deep_control_items(data)?;
+    let mut page: ControlPage = serde_json::from_str(
+        items
+            .first()
+            .and_then(|v| v["value"].as_str())
+            .ok_or_else(|| anyhow!("缺少控件信息"))?,
+    )?;
+    if items.len() != page.rows.len() + 1 || page.rows.len() > page.total.saturating_sub(offset) {
+        return Err(anyhow!("控件数量与节点不一致"));
+    }
+    let mut refs = HashMap::new();
+    for (i, row) in page.rows.iter_mut().enumerate() {
+        let backend_dom_node_id = items[i + 1]
+            .pointer("/value/backendNodeId")
+            .and_then(Value::as_i64)
+            .filter(|id| *id > 0)
+            .ok_or_else(|| anyhow!("无法定位控件，请重新 snapshot"))?;
+        let guard = row
+            .as_object_mut()
+            .and_then(|object| object.remove("_guard"))
+            .filter(Value::is_object);
+        let index = offset + i;
+        let ref_id = format!("@e{}", index + 1);
+        row["ref"] = json!(ref_id);
+        refs.insert(
+            ref_id.clone(),
+            ElementRef {
+                ref_id,
+                backend_dom_node_id,
+                index,
+                role: row["role"].as_str().unwrap_or_default().into(),
+                name: row["name"].as_str().unwrap_or_default().into(),
+                value: None,
+                description: None,
+                dom: guard.map(|guard| ElementDomInfo {
+                    guard: Some(guard),
+                    ..Default::default()
+                }),
+            },
+        );
+    }
+    Ok((page, refs))
+}
+
+// 扩展既可能直接返回结果数组，也可能用 results 字段包装。
+fn decode_controls(
+    data: &Value,
+    offset: usize,
+) -> Result<(ControlPage, HashMap<String, ElementRef>)> {
+    let data = &data.get("results").unwrap_or(data)[0];
+    decode_control_item(data, offset)
+}
+
+const CONTROLS_INCREMENTAL_SCRIPT: &str = include_str!("../assets/controls_incremental.js");
+const CONTROLS_SCRIPT: &str = include_str!("../assets/controls.js");
+
+enum IncrementalControls {
+    Hit {
+        url: String,
+        document: Value,
+        version: String,
+        total: usize,
+        returned: usize,
+    },
+    Full(ControlPage, HashMap<String, ElementRef>),
+}
+
+fn controls_incremental_enabled() -> bool {
+    match std::env::var("AGENT_BROWSER_CLI_CONTROLS_INCREMENTAL") {
+        Ok(value) => !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        ),
+        Err(_) => true,
+    }
+}
+
+fn control_scope(req: &SnapshotRequest) -> &'static str {
+    match (req.find, req.viewport) {
+        (true, true) => "find-viewport",
+        (true, false) => "find",
+        (false, true) => "viewport",
+        (false, false) => "controls",
+    }
+}
+
+async fn try_incremental_controls(
+    state: &AppState,
+    key: &str,
+    req: &SnapshotRequest,
+    limit: usize,
+    timeout: Duration,
+) -> Option<IncrementalControls> {
+    let options = json!({
+        "viewport": req.viewport,
+        "offset": req.offset,
+        "limit": limit,
+        "incremental": true
+    });
+    // 隔离世界不会污染页面主世界，也不会被页面脚本覆盖内置原型。
+    let expression = format!(
+        "({})(({}), {})",
+        CONTROLS_INCREMENTAL_SCRIPT, CONTROLS_SCRIPT, options
+    );
+    let group = Uuid::new_v4().to_string();
+    let batch = batch_cdp_call(
+        state,
+        key,
+        vec![
+            json!({"cmd":"cdp","method":"Page.getFrameTree","params":{}}),
+            json!({"cmd":"cdp","method":"Page.createIsolatedWorld","params":{
+                "frameId":"$0.frameTree.frame.id",
+                "worldName":"agent-browser-cli-controls-incremental"
+            }}),
+            json!({"cmd":"cdp","method":"Runtime.evaluate","controlRefs":true,"params":{
+                "contextId":"$1.executionContextId",
+                "expression":expression,
+                "objectGroup":group,
+                "serializationOptions":{"serialization":"deep","additionalParameters":{"maxNodeDepth":0}}
+            }}),
+            json!({"cmd":"cdp","method":"Runtime.releaseObjectGroup","params":{"objectGroup":group}}),
+        ],
+        timeout,
+    )
+    .await
+    .ok()?;
+    let results = batch.get("results").unwrap_or(&batch).as_array()?;
+    let eval_item = results.get(2)?;
+    let items = deep_control_items(eval_item).ok()?;
+    let header_text = items.first()?.get("value")?.as_str()?;
+    let header: Value = serde_json::from_str(header_text).ok()?;
+    if header.get("cached").and_then(Value::as_bool) == Some(true) {
+        if items.len() != 1 {
+            return None;
+        }
+        let url = header.get("url")?.as_str()?.to_owned();
+        let document = header.get("document").cloned().unwrap_or(Value::Null);
+        let total = usize::try_from(header.get("total")?.as_u64()?).ok()?;
+        let returned = usize::try_from(header.get("returned")?.as_u64()?).ok()?;
+        if returned != total.saturating_sub(req.offset).min(limit) {
+            return None;
+        }
+        if header
+            .get("rows")
+            .and_then(Value::as_array)
+            .is_some_and(|rows| !rows.is_empty())
+        {
+            return None;
+        }
+        return Some(IncrementalControls::Hit {
+            version: header["version"].as_str()?.to_owned(),
+            url,
+            document,
+            total,
+            returned,
+        });
+    }
+    match decode_control_item(eval_item, req.offset) {
+        Ok((page, refs)) => Some(IncrementalControls::Full(page, refs)),
+        Err(_) => None,
+    }
+}
+
+async fn controls_snapshot(
+    state: &AppState,
+    key: &str,
+    tab: &TabInfo,
+    mut req: SnapshotRequest,
+    limit: usize,
+    timeout: Duration,
+) -> Result<Value> {
+    locator::prepare_snapshot(state, key, &mut req, timeout).await?;
+    let incremental = req.diff
+        // 视口通常只有几个控件，实测直接采集比建立隔离世界及逐项检查更快。
+        && !req.viewport
+        && !req.find
+        && req.query.is_none()
+        && !req.filters.active()
+        && req.max_chars.is_none()
+        && controls_incremental_enabled();
+    let mut collected = None;
+    if incremental {
+        match try_incremental_controls(state, key, &req, limit, timeout).await {
+            Some(IncrementalControls::Hit {
+                url,
+                document,
+                version,
+                total,
+                returned,
+            }) => {
+                let next = req.offset + returned;
+                let has_more = next < total;
+                let scope = control_scope(&req);
+                let mut result = json!({
+                    "status": "success",
+                    "title": tab.title,
+                    "url": tab.url,
+                    "tab_id": tab.tab_id,
+                    "session_key": key,
+                    "scope": scope,
+                    "_control_version": version,
+                    "pagination": {
+                        "total_operable": total,
+                        "offset": req.offset,
+                        "limit": limit,
+                        "returned": returned,
+                        "has_more": has_more,
+                        "next_offset": has_more.then_some(next)
+                    }
+                });
+                result["tree"] = Value::Array(Vec::new());
+                if let Some(done) =
+                    delta::commit_unchanged(state, key, url, &req, document, result).await
+                {
+                    return Ok(done);
+                }
+                // 基线或范围不匹配时回退完整采集，避免复用错误基线。
+            }
+            Some(IncrementalControls::Full(page, refs)) => {
+                collected = Some((page, refs));
+            }
+            None => {}
+        }
+    }
+    let (page, mut refs) = if let Some(found) = collected {
+        found
+    } else {
+        let options = json!({"viewport":req.viewport, "offset":req.offset, "limit":limit});
+        let expression = locator::snapshot_expression(&req, options)?;
+        // 深度序列化会分配远程对象。每次独立分组，在同一批指令里释放，避免跨请求误释放。
+        let group = Uuid::new_v4().to_string();
+        let batch = batch_cdp_call(state, key, vec![
+            json!({"cmd":"cdp","method":"Runtime.evaluate","controlRefs":true,"params":{
+                "expression":expression,"objectGroup":group,
+                "serializationOptions":{"serialization":"deep","additionalParameters":{"maxNodeDepth":0}}
+            }}),
+            json!({"cmd":"cdp","method":"Runtime.releaseObjectGroup","params":{"objectGroup":group}})
+        ], timeout).await?;
+        decode_controls(&batch, req.offset)?
+    };
+    if req.filters.strict && page.total != 1 {
+        return Err(anyhow!(
+            "strict locator matched {} elements, expected 1",
+            page.total
+        ));
+    }
+    let returned = refs.len();
+    let next = req.offset + returned;
+    let scope = control_scope(&req);
+    let mut result = json!({"status":"success","title":tab.title,"url":tab.url,"tab_id":tab.tab_id,"session_key":key,
+        "scope":scope,
+        "pagination":{"total_operable":page.total,"offset":req.offset,"limit":limit,"returned":returned,
+            "has_more":next<page.total,"next_offset":(next<page.total).then_some(next)}});
+    result["tree"] = Value::Array(page.rows);
+    // batch 同样限制 JSON 的长度。紧凑文本的长度由 CLI 渲染后判断。
+    if let Some(max) = req.max_chars.filter(|_| !req.compact) {
+        let count = locator::fit_page(&mut result, max, locator::json_size)?;
+        refs.retain(|_, entry| entry.index < req.offset + count);
+    }
+    let page_url = page.url.clone();
+    if let Some(version) = page.version {
+        result["_control_version"] = json!(version);
+    }
+    let mut result = delta::commit(state, key, page.url, refs, &req, page.document, result).await;
+    if let Some(name) = req.save_locator.as_deref() {
+        locator::save_named(
+            state,
+            key,
+            name,
+            locator::rule_from_snapshot(&req),
+            &page_url,
+        )
+        .await?;
+        result["saved_locator"] = json!(name);
+        result["locator_target"] = json!(format!("locator={name}"));
+    }
+    Ok(result)
+}
 async fn snapshot_page(state: &AppState, req: SnapshotRequest) -> Result<Value> {
     let limit = req.limit.clamp(1, 1000);
     let tab_id = select_tab(
         state,
-        SessionSelector::new(req.switch_tab_id, req.browser, req.profile),
+        SessionSelector::new(
+            req.switch_tab_id.clone(),
+            req.browser.clone(),
+            req.profile.clone(),
+        ),
     )
     .await?;
     let timeout = Duration::from_secs_f64(req.timeout.max(0.1));
@@ -2411,50 +2886,55 @@ async fn snapshot_page(state: &AppState, req: SnapshotRequest) -> Result<Value> 
         .find(|tab| tab.session_key == tab_id)
         .cloned()
         .ok_or_else(|| anyhow!("snapshot: tab {tab_id} is not active"))?;
-    let ax = cdp_call(
+    if req.controls
+        || req.viewport
+        || req.find
+        || req.query.is_some()
+        || req.filters.active()
+        || req.max_chars.is_some()
+    {
+        if req.diff && req.max_chars.is_some() {
+            return Err(anyhow!("--diff cannot be combined with --max-chars"));
+        }
+        if req.details || req.max_chars == Some(0) {
+            return Err(anyhow!(
+                "controls require positive --max-chars and do not support --details"
+            ));
+        }
+        return controls_snapshot(state, &tab_id, &tab, req, limit, timeout).await;
+    }
+    let (nodes, cache_hit) = ax::fetch(
         state,
         &tab_id,
-        "Accessibility.getFullAXTree",
-        json!({}),
         timeout,
+        req.fresh || req.details,
+        req.ax_cache_ms,
     )
     .await?;
-    if !ax.ok {
-        return Err(anyhow!(ax.error.unwrap_or_else(|| {
-            "snapshot: Accessibility.getFullAXTree failed".to_string()
-        })));
-    }
-    let nodes_value = ax
-        .data
-        .and_then(|v| v.get("nodes").cloned())
-        .ok_or_else(|| anyhow!("snapshot: CDP response missing nodes"))?;
-    let nodes: Vec<AxNode> = serde_json::from_value(nodes_value)?;
+    let document = json!(nodes.first().and_then(|node| node.backend_dom_node_id));
     let mut builder = SnapshotBuilder::new(req.offset, limit, req.details);
-    let tree = builder.build(nodes);
-    let refs_for_details: Vec<_> = builder
-        .refs
-        .values()
-        .filter(|entry| entry.index >= req.offset && entry.index < req.offset + limit)
-        .cloned()
-        .collect();
+    let tree = builder.build(nodes.as_slice());
     let mut all_refs = builder.refs;
-    let detail_map =
-        collect_dom_details(state, &tab_id, &refs_for_details, req.details, timeout).await;
-    for (ref_id, detail) in detail_map {
-        if let Some(entry) = all_refs.get_mut(&ref_id) {
-            entry.dom = Some(detail);
-        }
-    }
+    // 普通快照只依赖 backendNodeId。仅 --details 需要逐个解析节点和读取属性。
     let tree = if req.details {
+        let visible: Vec<_> = all_refs
+            .values()
+            .filter(|entry| {
+                entry.index >= req.offset && entry.index < req.offset.saturating_add(limit)
+            })
+            .cloned()
+            .collect();
+        for (id, detail) in collect_dom_details(state, &tab_id, &visible, true, timeout).await {
+            if let Some(entry) = all_refs.get_mut(&id) {
+                entry.dom = Some(detail);
+            }
+        }
         attach_details_to_tree(tree, &all_refs)
     } else {
         tree
     };
     let total = all_refs.len();
-    let returned = all_refs
-        .values()
-        .filter(|entry| entry.index >= req.offset && entry.index < req.offset + limit)
-        .count();
+    let returned = total.saturating_sub(req.offset).min(limit);
     // `active_tabs` 返回的是面向 CLI 展示的 TabInfo，其中长 URL 会被截断。
     // snapshot 缓存必须保存完整 URL，否则后续 `@e` 操作会把截断 URL
     // 和页面真实 `location.href` 比较，误判为 `ref expired`。
@@ -2462,47 +2942,42 @@ async fn snapshot_page(state: &AppState, req: SnapshotRequest) -> Result<Value> 
     let snapshot_url = current_location(state, &tab_id, timeout)
         .await
         .unwrap_or_default();
-    {
-        let mut driver = state.driver.lock().await;
-        let generation = driver
-            .snapshots
-            .get(&tab_id)
-            .map(|cache| cache.generation + 1)
-            .unwrap_or(1);
-        driver.snapshots.insert(
-            tab_id.clone(),
-            SnapshotCache {
-                generation,
-                url: snapshot_url,
-                refs: all_refs,
-            },
-        );
-    }
     let has_more = req.offset + returned < total;
-    Ok(json!({
-        "status": "success",
-        "url": tab.url,
-        "title": tab.title,
-        "tab_id": tab.tab_id,
-        "session_key": tab_id,
-        "tree": tree,
-        "pagination": {
-            "total_operable": total,
-            "offset": req.offset,
-            "limit": limit,
-            "returned": returned,
-            "has_more": has_more,
-            "next_offset": if has_more { Some(req.offset + limit) } else { None::<usize> }
-        }
-    }))
+    Ok(delta::commit(
+        state,
+        &tab_id,
+        snapshot_url,
+        all_refs,
+        &req,
+        document,
+        json!({
+            "status": "success",
+            "url": tab.url,
+            "title": tab.title,
+            "tab_id": tab.tab_id,
+            "session_key": tab_id,
+            "cache_hit": cache_hit,
+            "tree": tree,
+            "pagination": {
+                "total_operable": total,
+                "offset": req.offset,
+                "limit": limit,
+                "returned": returned,
+                "has_more": has_more,
+                "next_offset": if has_more { Some(req.offset + limit) } else { None::<usize> }
+            }
+        }),
+    )
+    .await)
 }
+
+mod ax;
 
 struct SnapshotBuilder {
     offset: usize,
     limit: usize,
     operable_seen: usize,
     refs: HashMap<String, ElementRef>,
-    nodes: HashMap<String, AxNode>,
 }
 
 impl SnapshotBuilder {
@@ -2512,34 +2987,30 @@ impl SnapshotBuilder {
             limit,
             operable_seen: 0,
             refs: HashMap::new(),
-            nodes: HashMap::new(),
         }
     }
 
-    fn build(&mut self, nodes: Vec<AxNode>) -> Vec<Value> {
-        let mut child_ids = std::collections::HashSet::new();
-        for node in &nodes {
-            for child_id in &node.child_ids {
-                child_ids.insert(child_id.clone());
-            }
+    fn build(&mut self, nodes: impl AsRef<[AxNode]>) -> Vec<Value> {
+        let nodes = nodes.as_ref();
+        let mut by_id = HashMap::with_capacity(nodes.len());
+        let mut child_ids = std::collections::HashSet::with_capacity(nodes.len());
+        for node in nodes {
+            by_id.insert(node.node_id.as_str(), node);
+            child_ids.extend(node.child_ids.iter().map(String::as_str));
         }
-        let mut roots: Vec<String> = nodes
+        let mut roots: Vec<_> = nodes
             .iter()
-            .filter(|node| !child_ids.contains(&node.node_id))
-            .map(|node| node.node_id.clone())
+            .map(|node| node.node_id.as_str())
+            .filter(|id| !child_ids.contains(id))
             .collect();
         if roots.is_empty() {
             if let Some(first) = nodes.first() {
-                roots.push(first.node_id.clone());
+                roots.push(&first.node_id);
             }
         }
-        self.nodes = nodes
-            .into_iter()
-            .map(|node| (node.node_id.clone(), node))
-            .collect();
         roots
-            .iter()
-            .filter_map(|id| self.format_node(id))
+            .into_iter()
+            .filter_map(|id| self.format_node(id, &by_id))
             .flat_map(|value| match value {
                 Value::Array(items) => items,
                 other => vec![other],
@@ -2547,46 +3018,43 @@ impl SnapshotBuilder {
             .collect()
     }
 
-    fn format_node(&mut self, id: &str) -> Option<Value> {
-        let (role, name, value, description, backend_dom_node_id, child_ids) = {
-            let node = self.nodes.get(id)?;
-            (
-                ax_string(&node.role),
-                ax_string(&node.name),
-                ax_string(&node.value),
-                ax_string(&node.description),
-                node.backend_dom_node_id,
-                node.child_ids.clone(),
-            )
-        };
+    fn format_node(&mut self, id: &str, nodes: &HashMap<&str, &AxNode>) -> Option<Value> {
+        let node = nodes.get(id)?;
         let mut children = Vec::new();
-        for child_id in child_ids {
-            if let Some(child) = self.format_node(&child_id) {
+        for child_id in &node.child_ids {
+            if let Some(child) = self.format_node(child_id, nodes) {
                 match child {
                     Value::Array(items) => children.extend(items),
                     other => children.push(other),
                 }
             }
         }
-        let role_str = role.unwrap_or_default();
-        let skip_role = role_str.is_empty() || role_str == "none" || role_str == "generic";
-        let operable = is_operable_role(&role_str) && backend_dom_node_id.is_some();
+        let role_str = ax_string(&node.role).unwrap_or_default();
+        if matches!(role_str.as_str(), "" | "none" | "generic") {
+            return match children.len() {
+                0 => None,
+                1 => children.pop(),
+                _ => Some(Value::Array(children)),
+            };
+        }
+        let operable_id = node
+            .backend_dom_node_id
+            .filter(|_| is_operable_role(&role_str));
+        let visible = operable_id.is_some()
+            && self.operable_seen >= self.offset
+            && self.operable_seen - self.offset < self.limit;
+        let render = visible || !children.is_empty() || role_is_context(&role_str);
+        if !render && operable_id.is_none() {
+            return None;
+        }
+        let display = |text: String| truncate_text(&text, 160);
+        let name = non_empty(ax_string(&node.name)).map(display);
+        let value = non_empty(ax_string(&node.value)).map(display);
+        let description = ax_string(&node.description);
+        // Off-page controls still participate in postorder numbering and the
+        // cache, but need no JSON object unless they contain visible children.
         let mut obj = serde_json::Map::new();
-        obj.insert("role".to_string(), json!(role_str));
-        if let Some(name) = non_empty(name) {
-            obj.insert("name".to_string(), json!(truncate_text(&name, 160)));
-        }
-        if let Some(value) = non_empty(value) {
-            obj.insert("value".to_string(), json!(truncate_text(&value, 160)));
-        }
-        if let Some(description) = non_empty(description.clone()) {
-            obj.insert(
-                "description".to_string(),
-                json!(truncate_text(&description, 160)),
-            );
-        }
-        let mut include_self = false;
-        if operable {
+        if let Some(backend_dom_node_id) = operable_id {
             self.operable_seen += 1;
             let index = self.operable_seen - 1;
             let ref_id = format!("@e{}", self.operable_seen);
@@ -2594,42 +3062,39 @@ impl SnapshotBuilder {
                 ref_id.clone(),
                 ElementRef {
                     ref_id: ref_id.clone(),
-                    backend_dom_node_id: backend_dom_node_id.unwrap_or_default(),
+                    backend_dom_node_id,
                     index,
                     role: role_str.clone(),
-                    name: obj
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string(),
-                    value: obj.get("value").and_then(Value::as_str).map(str::to_string),
-                    description,
+                    name: name.clone().unwrap_or_default(),
+                    value: value.clone(),
+                    description: description.clone(),
                     dom: None,
                 },
             );
-            if index >= self.offset && index < self.offset + self.limit {
-                include_self = true;
-                obj.insert("ref".to_string(), json!(ref_id));
+            if visible {
+                obj.insert("ref".to_string(), Value::String(ref_id));
             }
         }
-        if skip_role {
-            if children.is_empty() {
-                None
-            } else if children.len() == 1 {
-                children.into_iter().next()
-            } else {
-                Some(Value::Array(children))
-            }
-        } else {
-            if !children.is_empty() {
-                obj.insert("children".to_string(), Value::Array(children));
-            }
-            if include_self || obj.contains_key("children") || role_is_context(&role_str) {
-                Some(Value::Object(obj))
-            } else {
-                None
-            }
+        if !render {
+            return None;
         }
+        obj.insert("role".to_string(), Value::String(role_str));
+        if let Some(name) = name {
+            obj.insert("name".to_string(), Value::String(name));
+        }
+        if let Some(value) = value {
+            obj.insert("value".to_string(), Value::String(value));
+        }
+        if let Some(description) = non_empty(description) {
+            obj.insert(
+                "description".to_string(),
+                Value::String(display(description)),
+            );
+        }
+        if !children.is_empty() {
+            obj.insert("children".to_string(), Value::Array(children));
+        }
+        Some(Value::Object(obj))
     }
 }
 
@@ -2715,6 +3180,7 @@ fn missing_dom_info(error: Option<String>) -> ElementDomInfo {
         selector: None,
         visible: None,
         dom_error: error,
+        guard: None,
     }
 }
 
@@ -2751,6 +3217,7 @@ fn parse_dom_info_value(value: &Value) -> ElementDomInfo {
             .map(str::to_string),
         visible: value.get("visible").and_then(Value::as_bool),
         dom_error: None,
+        guard: None,
     }
 }
 
@@ -2841,14 +3308,84 @@ async fn single_dom_info(
     Ok(parse_dom_info_value(value))
 }
 
+#[derive(Deserialize)]
+struct BatchRequest {
+    switch_tab_id: Option<String>,
+    browser: Option<String>,
+    profile: Option<String>,
+    steps: Vec<BatchStep>,
+    #[serde(default = "default_high_level_timeout")]
+    timeout: f64,
+}
+
+mod actions;
+mod receipts;
+pub(crate) use actions::{BatchStep, ClickChecks, WaitCondition};
+
+async fn batch_actions(
+    State(state): State<AppState>,
+    Json(req): Json<BatchRequest>,
+) -> Json<Value> {
+    touch(&state).await;
+    let mut completed = 0;
+    let mut failed_step = 1;
+    let result: Result<Value> = async {
+        if req.steps.is_empty() {
+            return Err(anyhow!("batch 至少需要一步操作"));
+        }
+        for (index, step) in req.steps.iter().enumerate() {
+            if let Err(e) = step.validate() {
+                failed_step = index + 1;
+                return Err(e);
+            }
+        }
+        let timeout = actions::duration(req.timeout)?;
+        // 只选一次会话，用户切换标签时不改变后续步骤的目标。
+        let key = select_tab(
+            &state,
+            SessionSelector::new(req.switch_tab_id, req.browser, req.profile),
+        )
+        .await?;
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut last = Value::Null;
+        for step in req.steps {
+            failed_step = completed + 1;
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(anyhow!("batch 超时，当前步骤未执行"));
+            }
+            last = tokio::time::timeout_at(deadline, step.run(&state, &key, remaining))
+                .await
+                .map_err(|_| anyhow!("batch 超时，当前步骤可能已执行，请先检查页面"))??;
+            completed += 1;
+        }
+        Ok(json!({"session_key":key,"completed":completed,"last":last}))
+    }
+    .await;
+    Json(match result {
+        Ok(value) => json!({"ok":true,"result":value}),
+        Err(err) => {
+            let mut failure = action_failure(err);
+            failure["completed"] = json!(completed);
+            failure["failed_step"] = json!(failed_step);
+            failure
+        }
+    })
+}
 async fn run_target_operation(
     state: &AppState,
     kind: OperationKind,
+    locator: locator::Options,
     selector: SessionSelector,
     target: &str,
     payload: Option<Value>,
     options: OperationOptions,
 ) -> Result<Value> {
+    if matches!(&kind, OperationKind::Click) {
+        if let Some(checks) = payload.as_ref() {
+            actions::ClickChecks::from_value(checks)?.validate()?;
+        }
+    }
     let tab_id = select_tab(state, selector).await?;
     let timeout = Duration::from_secs_f64(options.timeout.max(0.1));
     let before = if options.monitor {
@@ -2858,20 +3395,43 @@ async fn run_target_operation(
     } else {
         None
     };
-    let object_id = resolve_target_object(state, &tab_id, target, timeout).await?;
     let operation = match kind {
-        OperationKind::Click => dom_click(state, &tab_id, &object_id, timeout).await?,
-        OperationKind::Fill => {
-            dom_fill(
+        OperationKind::Click => {
+            let checks = actions::ClickChecks::from_value(&payload.unwrap_or_default())?;
+            let mut locator = locator;
+            locator.new_tab = checks.wait_new_tab;
+            actions::checked_click(
                 state,
                 &tab_id,
-                &object_id,
-                payload.unwrap_or_else(|| json!({})),
+                checks,
+                options.wait_timeout,
+                timeout,
+                locator::act(
+                    state,
+                    &tab_id,
+                    target,
+                    locator::Action::Click,
+                    &locator,
+                    timeout,
+                ),
+            )
+            .await?
+        }
+        OperationKind::Fill => {
+            locator::act(
+                state,
+                &tab_id,
+                target,
+                locator::Action::Fill(payload.unwrap_or_default()),
+                &locator,
                 timeout,
             )
             .await?
         }
-        OperationKind::MouseClick => dom_mouse_click(state, &tab_id, &object_id, timeout).await?,
+        OperationKind::MouseClick => {
+            let object_id = resolve_target_object(state, &tab_id, target, timeout).await?;
+            dom_mouse_click(state, &tab_id, &object_id, timeout).await?
+        }
     };
     finish_operation(state, tab_id, operation, before, options).await
 }
@@ -2950,41 +3510,25 @@ async fn wait_for_js_condition(
     timeout: f64,
     interval: f64,
 ) -> Result<Value> {
-    let script = format!(
-        r#"
-const __waitCode = {wait_json};
-const __deadline = Date.now() + {timeout_ms};
-const __interval = {interval_ms};
-const AsyncFunction = Object.getPrototypeOf(async function(){{}}).constructor;
-async function __run(code) {{
-  const trimmed = String(code || '').trim();
-  if (/^return\b/.test(trimmed)) return await (new AsyncFunction(trimmed))();
-  const value = eval(trimmed);
-  return value instanceof Promise ? await value : value;
-}}
-let value = null, error = null, ok = false;
-while (Date.now() <= __deadline) {{
-  try {{ value = await __run(__waitCode); error = null; if (value) {{ ok = true; break; }} }}
-  catch (e) {{ error = e.message || String(e); }}
-  await new Promise(resolve => setTimeout(resolve, __interval));
-}}
-return {{ ok, matched: ok, value, error }};
-"#,
-        wait_json = serde_json::to_string(wait_js).unwrap_or_else(|_| "\"\"".to_string()),
-        timeout_ms = (timeout.max(0.0) * 1000.0) as u64,
-        interval_ms = (interval.max(0.02) * 1000.0) as u64,
+    let predicate = format!(
+        r#"async () => {{
+            const code = {}.trim();
+            if (/^return\b/.test(code)) {{
+                const AsyncFunction = Object.getPrototypeOf(async function(){{}}).constructor;
+                return new AsyncFunction(code)();
+            }}
+            return eval(code);
+        }}"#,
+        json!(wait_js),
     );
-    Ok(execute_raw_js_with_session(
+    actions::observe(
         state,
-        &script,
-        Duration::from_secs_f64(timeout.max(0.1) + 1.0),
-        Some(session_key),
-        0,
+        session_key,
+        &predicate,
+        actions::duration(timeout.max(0.001))?,
+        interval,
     )
-    .await?
-    .result
-    .data
-    .unwrap_or(Value::Null))
+    .await
 }
 
 async fn select_tab(state: &AppState, selector: SessionSelector) -> Result<String> {
@@ -3235,15 +3779,26 @@ async fn resolve_target_object(
         Ok(format!("__selector:{}", target))
     }
 }
+// 仅当 @e 控件快照带有行身份时返回；旧 AX 引用与无行控件不产生额外分支。
+async fn ref_row_guard(state: &AppState, tab_id: &str, target: &str) -> Option<Value> {
+    let driver = state.driver.lock().await;
+    driver
+        .snapshots
+        .get(tab_id)?
+        .refs
+        .get(target)?
+        .dom
+        .as_ref()?
+        .guard
+        .clone()
+}
 
 async fn current_location(state: &AppState, tab_id: &str, timeout: Duration) -> Result<String> {
-    let response = execute_raw_js_on_tab(state, "return location.href", tab_id, timeout).await?;
-    Ok(response
-        .data
-        .unwrap_or(Value::Null)
+    let response = evaluate_value(state, tab_id, "location.href", timeout).await?;
+    response
         .as_str()
-        .unwrap_or_default()
-        .to_string())
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow!("无法读取当前页面 URL"))
 }
 
 fn is_ref_target(target: &str) -> bool {
@@ -4081,6 +4636,9 @@ async fn save_pdf(State(state): State<AppState>, Json(req): Json<SavePdfRequest>
     })
 }
 
+#[path = "screenshot_png.rs"]
+mod screenshot_png;
+
 async fn screenshot_page(state: &AppState, req: ScreenshotRequest) -> Result<Value> {
     let tab_id = select_tab(
         state,
@@ -4144,6 +4702,12 @@ async fn screenshot_page(state: &AppState, req: ScreenshotRequest) -> Result<Val
         .and_then(|data| data.get("data").and_then(Value::as_str).map(str::to_string))
         .ok_or_else(|| anyhow!("screenshot: CDP response missing data"))?;
     let bytes = decode_base64(&data)?;
+    let original_bytes = bytes.len();
+    let bytes = if format == "png" {
+        screenshot_png::optimize(bytes).await
+    } else {
+        bytes
+    };
     let path = req.out.unwrap_or_else(|| default_screenshot_path(format));
     write_bytes(&path, &bytes)?;
     Ok(json!({
@@ -4151,6 +4715,7 @@ async fn screenshot_page(state: &AppState, req: ScreenshotRequest) -> Result<Val
         "path": path,
         "format": format,
         "bytes": bytes.len(),
+        "saved_bytes": original_bytes - bytes.len(),
         "target": target,
         "full_page": req.full_page
     }))
@@ -4346,13 +4911,75 @@ fn decode_base64(input: &str) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn evaluation_handles_malformed_reply() {
+        for invalid in [json!("timeout"), json!(null), json!({})] {
+            assert!(evaluation_value(invalid).is_err());
+        }
+        assert_eq!(
+            evaluation_value(json!({"result":{"value":42}})).unwrap(),
+            42
+        );
+    }
     use super::*;
     use axum::http::HeaderValue;
 
+    #[test]
+    fn controls_preserve_backend_ids_and_pagination() {
+        let meta = json!({"url":"https://example.org/","total":12,
+            "rows":[{"role":"button","name":"查询","disabled":true}]});
+        let batch = json!([{"result":{"deepSerializedValue":{"value":[
+            {"value":meta.to_string()}, {"value":{"backendNodeId":73}}
+        ]}}}]);
+        for value in [&batch, &json!({"results":batch})] {
+            let (page, refs) = decode_controls(value, 10).unwrap();
+            assert_eq!(page.rows[0]["ref"], "@e11");
+            assert_eq!(page.rows[0]["disabled"], true);
+            assert_eq!(refs["@e11"].backend_dom_node_id, 73);
+        }
+        let mut missing = batch.clone();
+        missing[0]["result"]["deepSerializedValue"]["value"][1] = Value::Null;
+        assert!(decode_controls(&missing, 10).is_err());
+        assert!(decode_controls(&batch, 12).is_err());
+    }
+    #[test]
+    fn controls_keep_private_row_guard_without_changing_rows() {
+        let meta = json!({"url":"https://example.org/","total":1,
+            "rows":[{"role":"button","name":"详情","context":"订单 5 金额 10 元",
+                "_guard":{"id":"data-order-id=5","context":"订单 5 金额 10 元","unknown":false}}]});
+        let batch = json!([{"result":{"deepSerializedValue":{"value":[
+            {"value":meta.to_string()}, {"value":{"backendNodeId":91}}
+        ]}}}]);
+        let (page, refs) = decode_controls(&batch, 0).unwrap();
+        assert!(page.rows[0].get("_guard").is_none());
+        let guard = refs["@e1"].dom.as_ref().unwrap().guard.as_ref().unwrap();
+        assert_eq!(guard["id"], "data-order-id=5");
+        assert_eq!(guard["context"], "订单 5 金额 10 元");
+    }
+
+    mod batch_tests {
+        use super::*;
+        include!("server/actions/tests.rs");
+    }
+
+    #[test]
+    fn fast_evaluation_reports_exceptions_and_rejects_invalid_steps() {
+        let error =
+            check_evaluation(&json!({"exceptionDetails":{"exception":{"description":"boom"}}}))
+                .unwrap_err();
+        assert_eq!(error.to_string(), "boom");
+        assert!(serde_json::from_value::<Vec<BatchStep>>(json!([
+            {"action":"click","target":"#submit"}, {"action":"fill","target":"#name"}
+        ]))
+        .is_err());
+    }
     fn test_state() -> AppState {
         let (shutdown, _shutdown_rx) = mpsc::unbounded_channel();
         AppState {
             driver: Arc::new(Mutex::new(DriverState::default())),
+            receipts: Default::default(),
+            ax_cache: Default::default(),
+            locators: Default::default(),
             started_at: SystemTime::now(),
             last_activity: Arc::new(Mutex::new(Instant::now())),
             shutdown,

@@ -35,7 +35,7 @@
 
 ## 致谢
 
-本项目的浏览器控制能力提取并改造自 [GenericAgent](https://github.com/lsdefine/GenericAgent) 项目中的 Web 工具链，包括 `TMWebDriver`、`simphtml` 和 `tmwd_cdp_bridge` 扩展相关思路与实现。
+本项目的浏览器控制能力提取并改造自 [GenericAgent](https://github.com/lsdefine/GenericAgent) 项目中的 Web 工具链，包括 `TMWebDriver`、`simphtml` 和浏览器桥接扩展相关思路与实现。
 
 感谢 GenericAgent 项目提供的浏览器桥接、页面简化、CDP 控制和实践 SOP。本仓库在此基础上做了面向独立使用和 CLI 调用的整理与增强。
 
@@ -92,7 +92,7 @@
 .
 ├── Cargo.toml                    # Rust 工程配置
 ├── src/                          # Rust CLI / 常驻服务 / bridge
-├── assets/tmwd_cdp_bridge/       # Chrome MV3 扩展
+├── assets/browser_bridge/        # Chrome MV3 扩展
 ├── assets/simphtml_opt.js        # 页面简化脚本
 ├── assets/simphtml_find_list.js  # 列表识别脚本
 ├── npm/                          # npm 启动脚本
@@ -122,12 +122,12 @@ cargo build --release
 
 也可以手动安装：
 
-1. 从 [最新 Release](https://github.com/sleepinginsummer/agent-browser-cli/releases/latest) 下载 `chrome-extensions.zip`，下载后解压，Chrome 打开 `chrome://extensions`，开启“开发者模式”，点击“加载已解压的扩展程序”，选择解压后的 `tmwd_cdp_bridge` 目录。
+1. 从 [最新 Release](https://github.com/sleepinginsummer/agent-browser-cli/releases/latest) 下载 `chrome-extensions.zip`，解压到 `browser_bridge` 目录，Chrome 打开 `chrome://extensions`，开启“开发者模式”，点击“加载已解压的扩展程序”，选择直接包含 `manifest.json` 的目录。
 
 2. 本地源码构建时，也可以直接加载扩展目录：
 
 ```text
-assets/tmwd_cdp_bridge
+assets/browser_bridge
 ```
 
 3. Chrome 需要至少打开一个正常网页标签页，不要只停留在 `about:blank` 或 `chrome://` 页面。
@@ -185,6 +185,42 @@ agent-browser-cli tabs --profile work
 ### 弹窗抑制
 
 扩展不再默认重写页面的 `alert` / `confirm` / `prompt`。只有 CLI 执行页面脚本命令期间会临时抑制原生弹窗，命令结束后恢复，避免长期污染业务页面全局函数。
+
+## 低延迟操作
+
+具名选项可放在主命令前、多级命令之间或位置参数后。位置参数保留原顺序，`--` 后按字面处理。以下写法可直接用于脚本。
+
+```sh
+agent-browser-cli --tab 12 exec 'return document.title'
+agent-browser-cli network --tab 12 list
+printf '%s\n' 'return document.title' | agent-browser-cli exec --stdin --tab 12
+```
+
+`--version` 和 `capabilities` 可离线检查本地 CLI。后者不检查扩展版本。`exec --stdin` 接受最多 1 MiB UTF-8 脚本，与位置脚本和 `--file` 互斥。`click` 和 `fill` 可加 `--compact` 精简成功输出。
+
+```bash
+agent-browser-cli snapshot --viewport --compact
+agent-browser-cli snapshot --controls --limit 500 --compact
+agent-browser-cli exec --fast --compact 'return document.title'
+agent-browser-cli batch --compact '[{"action":"fill","target":"#q","value":"手机"},{"action":"click","target":"#go"},{"action":"text","target":"#out"}]'
+```
+
+- `--viewport` 按元素矩形与视口是否相交筛选主文档常用控件，可能包含被遮挡的元素。`--controls` 包含屏幕外控件。两者按 DOM 顺序分页，只有当前页生成的 `@e` 可用。需要完整无障碍语义、复杂组件或详情时用普通 `snapshot`。读取正文用 `scan`。
+- `snapshot --compact` 输出带层级的文本，保留引用和下一页偏移。省略新选项时保留原有 JSON 格式。
+- `exec --fast` 直接通过 CDP 执行异步函数体，显式 `return` 可序列化的结果。支持 `await`，不抑制弹窗，不收集新标签，不支持扩展 JSON、`--monitor` 或 `--wait-js`。需要这些行为时用普通 `exec`。
+- [批处理与等待](docs/actions.md)支持在一次调用里填表、点击、等结果、断言和提取。默认总超时 30 秒，失败停在出错步骤，之前的操作不会回滚。成功时 `batch --compact` 只输出最后一步的 JSON。
+- [语义定位](docs/locators.md)可按行上下文、标签或角色查找。提交前可用 `click --role button --name 查询 --ensure --wait-response /api/orders --expect-text 完成` 同时核对新响应和页面提示。不要把 HTTP 成功当成业务成功。
+- `click --wait-new-tab` 用扩展的 `webNavigation` 权限核对新标签的来源。与 `--wait-url` 合用时等待新页网址匹配。`--expect-json` 配合 `--wait-response` 在扩展内校验响应字段。升级需要重新加载扩展并确认新增权限。
+- [任务和工作流](docs/workflows.md)支持限定标签、并行搜索、参数化回放和显式录制。人工录制只接收浏览器可信事件，结构路径随页面布局变化可能指向不同控件，回放前请检查。
+- `snapshot --diff --compact` 首次或基线失效时返回基线。后续同页面、同范围、同分页只返回控件新增、修改和删除。无变化输出 `unchanged`。重排会重发基线。每个会话仅保留上次快照，切换范围后请使用新引用。正文变化用 `wait --change` 或 `scan --text-only --max-chars 2000`。
+- 新扩展在页面状态检查通过时默认最多复用 2 秒的完整无障碍树。静态页翻页可从首次读取起指定 `--ax-cache-ms 15000`（上限 30000）。`cache_hit` 表示是否命中。样式或组件内部变化可能无法检测，需要强制重采时用 `snapshot --fresh`。
+- [跨域 frame](docs/frames.md) 用 `frames` 列出可访问的文档，再用 `snapshot --frame 4 --limit 10` 获取控件。`@f…` 支持 click、fill 的 `--ensure` 和 batch text，重新采集该 frame 或导航后旧引用失效。用 `wait --frame 4 --text 完成` 确认子文档中的结果。
+- 有写操作时可给 batch 或 workflow run 加唯一的 `--request-id order-123`，断线后用 `result order-123` 查询，任务内加相同 `--task`。同一 daemon 保留最多 128 个回执，完成后保留 10 分钟，超过 256 KiB 只记状态。相同 ID 和参数只返回已有状态或结果。重启或过期后 `unknown` 无法判断是否已执行，先核对业务记录，避免重复提交。
+- macOS 和 Linux 的 PNG 截图会在预算内尝试无损重编码，逐像素核验且更小时才采用。`saved_bytes` 为节省的字节数。图像尺寸没有变化，通常不会降低[按图像尺寸计算的视觉 Token](https://platform.openai.com/docs/guides/images-vision)。需要减少像素时可用 `screenshot --selector '#orders'`。
+- Unix 的 npm 安装脚本会尝试将命令入口换成同版本 Rust 程序。Windows、禁用安装脚本或替换失败时使用 JS 启动器，仍需对应平台的二进制。网络等待、跨域 frame 和 AX 缓存需要重新加载配套扩展。
+- 本地开发时先 `cargo build --release`，再运行 `target/release/agent-browser-cli restart`，用同一版本客户端和 daemon 测试。重启会清空已有快照引用和监听缓存。
+
+运行 `node scripts/benchmark-browser.mjs --web --long` 会预热一次，测量 30 轮，核对订单页及 W3C PNG 规范页结果并关闭测试页。默认使用本地 release，可加 `--installed` 测 PATH 中的命令或 `--wrapper` 测 JS 启动器。用 `ABC_TEST_BROWSER`、`ABC_TEST_PROFILE` 指定实例。默认需要文件访问权限，也可将 `ABC_TEST_FIXTURE` 设为本地 HTTP 服务提供的订单样例网址。
 
 ## 快速自检
 
@@ -252,7 +288,7 @@ ai一句话更新
 请阅读 https://github.com/sleepinginsummer/agent-browser-cli/blob/main/AI_INSTALL.md，按说明更新 CLI、重新下载插件 zip 到用户指定位置，用户手动加载 Chrome 扩展，并更新相关 SKILL.md。
 ```
 
-如果 Chrome 扩展有更新，在 `chrome://extensions` 中重新下载 zip 覆盖，然后重新加载 `assets/tmwd_cdp_bridge` 扩展。
+升级时，将新版 ZIP 解压到原来加载的目录，在 `chrome://extensions` 重新加载扩展。直接从仓库加载的用户若旧路径已不存在，请改选 `assets/browser_bridge`，避免同时启用两份扩展。
 
 
 ## 卸载
@@ -271,7 +307,7 @@ rm -f .agent-browser-cli.log .agent-browser-cli.lock
 rm -rf ~/.agents/skills/agent-browser-cli
 ```
 
-最后在 Chrome 扩展管理页中移除 `TMWD CDP Bridge` 扩展，或删除已加载的 `assets/tmwd_cdp_bridge` 扩展配置。
+最后在 Chrome 扩展管理页中移除 `Agent Browser CLI Bridge` 扩展，或删除已加载的 `assets/browser_bridge` 扩展配置。
 
 
 

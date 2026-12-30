@@ -46,10 +46,13 @@ document.querySelectorAll('#agent-browser-cli-ind,#agent-browser-cli-style').for
     const commandAt = Number(lastCommandAt) || 0;
     if (commandAt > lastSeenCommandAt) lastSeenCommandAt = commandAt;
     const activeRecently = lastSeenCommandAt > 0 && Date.now() - lastSeenCommandAt <= 10000;
-    d.style.display = connected && !dismissed && activeRecently ? 'flex' : 'none';
-    label.textContent = 'agent_browser_cli: 已连接';
-    d.dataset.connected = connected ? '1' : '0';
-    d.dataset.detail = detail || '';
+    // 重复写入相同内容也会触发 MutationObserver，导致静态页的快照缓存失效。
+    const display = connected && !dismissed && activeRecently ? 'flex' : 'none';
+    const status = connected ? '1' : '0';
+    if (d.style.display !== display) d.style.display = display;
+    if (label.textContent !== 'agent_browser_cli: 已连接') label.textContent = 'agent_browser_cli: 已连接';
+    if (d.dataset.connected !== status) d.dataset.connected = status;
+    if (d.dataset.detail !== (detail || '')) d.dataset.detail = detail || '';
   }
   function setExpanded(expanded) {
     d.dataset.expanded = expanded ? '1' : '0';

@@ -1,0 +1,34 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>浏览器操作验收</title>
+<style>body{font:16px sans-serif;max-width:850px;margin:auto}button,input,select{padding:6px;margin:4px}article{padding:4px}</style>
+<h1>订单管理</h1>
+<label>客户名<input id="customer"></label>
+<label>城市<select id="city"><option>北京</option><option>上海</option></select></label>
+<label><input type="checkbox" id="agree">已确认</label>
+<button id="save" disabled>保存</button><output id="result"></output>
+<p><button id="preview">预览</button><button id="next">下一页</button><button id="refresh">刷新列表</button></p>
+<main></main><div id="host"></div><div id="frame"></div>
+<script>
+const $=id=>document.getElementById(id);
+const log=window.events=[];
+const count=Number(new URLSearchParams(location.search).get('rows'))||12;
+const list=document.querySelector('main');
+for(let i=1;i<=count;i++){
+ const row=document.createElement('article');
+ row.innerHTML=`<span class="order">订单 ${1000+i}</span> <span class="price">${i*137%997} 元</span> <button>详情</button>`;
+ row.querySelector('button').onclick=()=>{log.push('detail'+i);$('result').textContent=`正在查看订单 ${1000+i}`};
+ list.append(row);
+}
+$('agree').onchange=()=>{$('save').disabled=!$('agree').checked};
+$('save').onclick=async()=>{
+ log.push('save');const res=await fetch('/api/save');const data=await res.json();
+ $('result').textContent=data.success?`保存成功 ${$('customer').value} ${$('city').value}`:'保存失败';
+};
+$('preview').onclick=()=>{log.push('preview');window.open('/orders-300.html?preview','_blank')};
+$('next').onclick=()=>{log.push('next');setTimeout(()=>location.hash='done',120)};
+$('refresh').onclick=()=>{log.push('refresh');setTimeout(()=>{list.querySelector('button').textContent='已更新';$('result').textContent='刷新完成'},200)};
+$('host').attachShadow({mode:'open'}).innerHTML='<button>影子按钮</button>';
+$('host').shadowRoot.querySelector('button').onclick=()=>{log.push('shadow');$('result').textContent='影子已点击'};
+if(location.search.includes('frame=1')){
+ const f=document.createElement('iframe');f.src=location.origin.replace('127.0.0.1','localhost')+'/orders-300.html';$('frame').append(f);
+}
+</script></html>

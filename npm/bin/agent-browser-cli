@@ -1,0 +1,3 @@
+#!/usr/bin/env node
+// Windows、禁用安装脚本或缺失平台包时保留原有启动逻辑。
+require("./agent-browser-cli.js");

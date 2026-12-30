@@ -29,7 +29,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - run: node --check assets/tmwd_cdp_bridge/background.js
-      - run: node --check assets/tmwd_cdp_bridge/content.js
-      - run: node --check assets/tmwd_cdp_bridge/popup.js
+      - run: node --check assets/browser_bridge/background.js
+      - run: node --check assets/browser_bridge/content.js
+      - run: node --check assets/browser_bridge/popup.js
       - run: node --test tests/*.test.mjs
