@@ -15,7 +15,7 @@ Real Chrome session reuse · Millisecond Rust CLI · Semantic locators · Idempo
   <a href="https://github.com/sleepinginsummer/agent-browser-cli/pulls"><img src="https://img.shields.io/badge/PRs-welcome-brightgreen" alt="PRs welcome"></a>
 </p>
 
-[Speed Benchmarks](#speed-benchmarks) · [Comparison](#comparison-with-similar-tools) · [AI One-Line Install](#ai-one-line-install) · [Manual Install](#manual-installation) · [Chrome Extension](#chrome-extension) · [Common Commands](#common-commands) · [Changelog](CHANGELOG.md) · [Uninstall](#uninstall)
+[Speed Benchmarks](#speed-benchmarks) · [Comparison](#comparison-with-similar-tools) · [AI One-Line Install](#ai-one-line-install) · [Manual Install](#manual-installation) · [Chrome Extension](#chrome-extension) · [Changelog](CHANGELOG.md) · [Uninstall](#uninstall)
 
 [中文](README.md) | English
 
@@ -110,46 +110,6 @@ cargo build --release
 4. Upgrading to `v1.0.0`: the extension moved to `assets/browser_bridge` (v2.4, adding `webNavigation` for accurate new-tab source tracking). Remove any older copy before loading the new one.
 
 ---
-
-## Common Commands
-
-Named flags can appear before or after subcommands (`--tab 12 snapshot` equals `snapshot --tab 12`), and common aliases like `--tab-id`, `--output`, and `--fullpage` are supported:
-
-```bash
-# Inspect tabs and tab tree
-agent-browser-cli tabs --profile work
-agent-browser-cli tabtree
-
-# Fast perception (pick the lightest view needed)
-agent-browser-cli snapshot --tab "$key" --viewport --compact      # viewport controls (~6 ms)
-agent-browser-cli snapshot --tab "$key" --controls --diff         # incremental diff (3 tokens if unchanged)
-agent-browser-cli snapshot --tab "$key" --depth 3                 # shallow AX skeleton (~3 ms)
-
-# Semantic locators & reliable actions
-agent-browser-cli find --role button --name Details --context 'Order 211' --strict
-agent-browser-cli fill '#q' 'keyword' --tab "$key" --ensure       # occlusion + controlled read-back check
-agent-browser-cli click '#save' --tab "$key" --ensure \
-  --wait-response 'POST /api/save' --match-request '{"id":211}' \
-  --expect-json '{"ok":true}' --wait-timeout 10
-
-# Skeleton debounce wait & stdin scripts
-agent-browser-cli wait --tab "$key" --selector '#table' --stable-ms 300
-agent-browser-cli exec --tab "$key" --stdin <<'JS'
-return document.title;
-JS
-
-# Atomic multi-step batch with idempotent receipt
-agent-browser-cli batch --tab "$key" --request-id order-1 '[
-  {"action":"fill","target":"#name","value":"demo","ensure":true},
-  {"action":"click","target":"#submit","ensure":true,"wait_response":"POST /api/save"}
-]'
-agent-browser-cli result order-1
-
-# Screenshots, capabilities & diagnostics
-agent-browser-cli screenshot --tab "$key" --full-page --out /tmp/page.png
-agent-browser-cli capabilities
-agent-browser-cli doctor
-```
 
 Detailed docs: [docs/actions.md](docs/actions.md), [docs/locators.md](docs/locators.md), [docs/frames.md](docs/frames.md), [docs/workflows.md](docs/workflows.md), and [docs/performance.md](docs/performance.md).
 

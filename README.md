@@ -15,7 +15,7 @@
   <a href="https://github.com/sleepinginsummer/agent-browser-cli/pulls"><img src="https://img.shields.io/badge/PRs-welcome-brightgreen" alt="PRs welcome"></a>
 </p>
 
-[速度实测](#速度实测) · [同类工具对比](#同类工具对比) · [AI 一句话安装](#ai-一句话安装) · [手动安装](#手动安装) · [Chrome 扩展](#chrome-扩展) · [常用命令](#常用命令) · [更新日志](CHANGELOG.md) · [卸载](#卸载)
+[速度实测](#速度实测) · [同类工具对比](#同类工具对比) · [AI 一句话安装](#ai-一句话安装) · [手动安装](#手动安装) · [Chrome 扩展](#chrome-扩展) · [更新日志](CHANGELOG.md) · [卸载](#卸载)
 
 中文 | [English](README_EN.md)
 
@@ -110,46 +110,6 @@ cargo build --release
 4. 升级到 `v1.0.0` 时，扩展目录已从旧路径迁至 `assets/browser_bridge`（v2.4，新增 `webNavigation` 权限用于精准识别新开标签页来源），请移除旧扩展后重新加载，避免同时启用两份。
 
 ---
-
-## 常用命令
-
-具名选项支持放在子命令前后任意位置（例如 `--tab 12 snapshot` 和 `snapshot --tab 12` 等价），也兼容 `--tab-id`、`--output`、`--fullpage` 等常见别名：
-
-```bash
-# 查看标签页与树形结构
-agent-browser-cli tabs --profile work
-agent-browser-cli tabtree
-
-# 快速看页面（按需挑最轻的）
-agent-browser-cli snapshot --tab "$key" --viewport --compact      # 首屏控件（~6 ms）
-agent-browser-cli snapshot --tab "$key" --controls --diff         # 增量变化（无变化仅 3 Token）
-agent-browser-cli snapshot --tab "$key" --depth 3                 # 浅层 AX 骨架（~3 ms）
-
-# 语义定位与稳健操作
-agent-browser-cli find --role button --name 详情 --context '订单 211' --strict
-agent-browser-cli fill '#q' '关键词' --tab "$key" --ensure        # 自带遮挡检测与防弹回回读
-agent-browser-cli click '#save' --tab "$key" --ensure \
-  --wait-response 'POST /api/save' --match-request '{"id":211}' \
-  --expect-json '{"ok":true}' --wait-timeout 10
-
-# 骨架屏防抖等待与长脚本标准输入
-agent-browser-cli wait --tab "$key" --selector '#table' --stable-ms 300
-agent-browser-cli exec --tab "$key" --stdin <<'JS'
-return document.title;
-JS
-
-# 一次提交多步并带幂等回执
-agent-browser-cli batch --tab "$key" --request-id order-1 '[
-  {"action":"fill","target":"#name","value":"示例","ensure":true},
-  {"action":"click","target":"#submit","ensure":true,"wait_response":"POST /api/save"}
-]'
-agent-browser-cli result order-1
-
-# 截图、能力查询与诊断
-agent-browser-cli screenshot --tab "$key" --full-page --out /tmp/page.png
-agent-browser-cli capabilities
-agent-browser-cli doctor
-```
 
 更多细节文档见 [docs/actions.md](docs/actions.md)、[docs/locators.md](docs/locators.md)、[docs/frames.md](docs/frames.md)、[docs/workflows.md](docs/workflows.md) 和 [docs/performance.md](docs/performance.md)。
 
