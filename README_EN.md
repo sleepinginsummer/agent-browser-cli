@@ -104,9 +104,10 @@ cargo build --release
 
 ## Chrome Extension
 
-1. Install from the [Chrome Web Store](https://chrome.google.com/webstore/detail/lagdcijjomlmjdankfoejpnmcajpencl) (recommended).
+1. Install from the [Chrome Web Store](https://chrome.google.com/webstore/detail/lagdcijjomlmjdankfoejpnmcajpencl) (recommended) — ready to use with zero config files.
 2. Or load unpacked: open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select `assets/browser_bridge`.
-3. Upgrading to `v1.0.0`: the extension moved to `assets/browser_bridge` (v2.4, adding `webNavigation` for accurate new-tab source tracking). Remove any older copy before loading the new one.
+3. Not sure if the extension or port is connected? Ask your AI to run `agent-browser-cli doctor` or follow [AI_INSTALL.md](AI_INSTALL.md) step by step.
+4. Upgrading to `v1.0.0`: the extension moved to `assets/browser_bridge` (v2.4, adding `webNavigation` for accurate new-tab source tracking). Remove any older copy before loading the new one.
 
 ---
 

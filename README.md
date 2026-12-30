@@ -104,9 +104,10 @@ cargo build --release
 
 ## Chrome 扩展
 
-1. 推荐直接从 [Chrome 应用商店](https://chrome.google.com/webstore/detail/lagdcijjomlmjdankfoejpnmcajpencl) 安装扩展。
+1. 推荐直接从 [Chrome 应用商店](https://chrome.google.com/webstore/detail/lagdcijjomlmjdankfoejpnmcajpencl) 安装扩展，装完即可直接用，无需手工写配置文件。
 2. 如需加载开发版或离线包：打开 `chrome://extensions`，开启「开发者模式」，点击「加载已解压的扩展程序」，选择仓库里的 `assets/browser_bridge` 目录。
-3. 升级到 `v1.0.0` 时，扩展目录已从旧路径迁至 `assets/browser_bridge`（v2.4，新增 `webNavigation` 权限用于精准识别新开标签页来源），请移除旧扩展后重新加载，避免同时启用两份。
+3. 不确定环境或端口是否连通？直接让 AI 帮你跑 `agent-browser-cli doctor` 排查，或按 [AI_INSTALL.md](AI_INSTALL.md) 一步引导完成。
+4. 升级到 `v1.0.0` 时，扩展目录已从旧路径迁至 `assets/browser_bridge`（v2.4，新增 `webNavigation` 权限用于精准识别新开标签页来源），请移除旧扩展后重新加载，避免同时启用两份。
 
 ---
 
