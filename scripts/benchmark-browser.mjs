@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { performance } from 'node:perf_hooks';
+import { ready as waitForPage } from '../tests/e2e_helpers.mjs';
 
 // 使用本地 release 和正式 npm 启动器。只在本脚本新开的标签页中操作。
 const file = path => fileURLToPath(new URL(path, import.meta.url));
@@ -18,6 +21,28 @@ const samples = new Map();
 function cli(...args) {
   const command = installed ? 'agent-browser-cli' : wrapper ? process.execPath : binary;
   return execFileSync(command, wrapper && !installed ? [launcher, ...args] : args, { env, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 });
+}
+function cliWithStderr(...args) {
+  const command = installed ? 'agent-browser-cli' : wrapper ? process.execPath : binary;
+  const res = spawnSync(command, wrapper && !installed ? [launcher, ...args] : args, { env, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 });
+  if (res.status !== 0) throw new Error(res.stderr || res.stdout || `exit ${res.status}`);
+  return { stdout: res.stdout || '', stderr: res.stderr || '' };
+}
+async function serveFixtures() {
+  const ordersHtml = readFileSync(file('../tests/fixtures/orders-300.html'), 'utf8');
+  const shadowHtml = readFileSync(file('../tests/fixtures/shadow-mail.html'), 'utf8');
+  const server = createServer((req, res) => {
+    const body = req.url?.includes('shadow-mail') ? shadowHtml : ordersHtml;
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    res.end(body);
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  return {
+    ordersUrl: `http://127.0.0.1:${port}/orders-300.html`,
+    shadowUrl: `http://127.0.0.1:${port}/shadow-mail.html`,
+    close: () => new Promise(resolve => server.close(resolve)),
+  };
 }
 function open(url) {
   const scope = [];
@@ -43,21 +68,21 @@ function measure(round, name, ...args) {
   return output;
 }
 function ready(tab, condition) {
-  const deadline = performance.now() + 15000;
-  do {
-    const state = JSON.parse(cli('exec', '--fast', '--compact', '--tab', tab, `return document.readyState !== 'loading' && (${condition})`));
-    if (state === true) return;
-    if (state?.ok === false && !state.error?.includes('未连接')) throw new Error(state.error);
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
-  } while (performance.now() < deadline);
-  throw new Error('测试页面未就绪');
+  return waitForPage(tab, condition, args => JSON.parse(cli(...args)), 15000);
 }
 
+const fixtures = await serveFixtures();
 try {
-  const tab = open(env.ABC_TEST_FIXTURE || file('../tests/fixtures/orders-300.html'));
-  ready(tab, `document.querySelectorAll('article').length === 300`);
+  const tab = open(env.ABC_TEST_FIXTURE || fixtures.ordersUrl);
+  await ready(tab, `document.querySelectorAll('article').length === 300`);
+  const shadowTab = process.argv.includes('--shadow') ? open(fixtures.shadowUrl) : null;
+  if (shadowTab) {
+    await ready(shadowTab, `!!document.getElementById('mail-app')?.shadowRoot`);
+    const w = JSON.parse(cli('wait', '--tab', shadowTab, '--selector', '.mail-item', '--deep', '--timeout', '10'));
+    assert.equal(w.ok, true, w.error);
+  }
   const web = process.argv.includes('--web') ? open('https://www.w3.org/TR/PNG/') : null;
-  if (web) ready(web, `document.title.includes('PNG') && document.links.length > 2000`);
+  if (web) await ready(web, `document.title.includes('PNG') && document.links.length > 2000`);
   const rounds = process.argv.includes('--long') ? 30 : 10;
   for (let i = 0; i <= rounds; i++) {
     const steps = [
@@ -86,8 +111,49 @@ try {
     assert.match(all, /订单 300 金额 223 元/);
     const run = (name, js) => JSON.parse(measure(i, name, 'exec', '--tab', tab, '--fast', '--compact', js));
     assert.equal(run('最小脚本', 'return 42'), 42);
+    assert.equal(measure(i, '轻量纯文本(--raw)', 'exec', '--tab', tab, '--fast', '--raw', 'return document.title').trim(), 'CLI 订单测试');
     assert.deepEqual(run('前三笔', String.raw`return [...document.querySelectorAll('article')].map(e=>e.innerText.match(/\d+/g).slice(0,2).map(Number)).sort((a,b)=>b[1]-a[1]).slice(0,3)`), [[211,991],[80,990],[291,984]]);
     assert.equal(run('脚本填表', `document.querySelector('#q').value='v${i}'; document.querySelector('#city').value='x${i}'; document.querySelector('#go').click(); return document.querySelector('#out').textContent`), `v${i}/x${i}`);
+    if (shadowTab) {
+      const fDeep = measure(i, 'Shadow DOM 定位(find --deep)', 'find', '搜索', '--deep', '--compact', '--tab', shadowTab);
+      assert.match(fDeep, /button "搜索"/);
+      const extSteps = [{
+        action: 'extract',
+        target: '.mail-item',
+        deep: true,
+        fields: { subject: '.subject', sender: '.sender', date: '.date' },
+        filter: { field: 'subject', contains_any: ['赞助', '合作', 'sponsor'], exclude: '退订', ignore_case: true },
+        limit: 10
+      }];
+      const extOut = JSON.parse(measure(i, 'Shadow DOM 提取过滤(batch)', 'batch', '--compact', '--tab', shadowTab, JSON.stringify(extSteps)));
+      const first = { subject: '商务合作与住宅代理赞助邀约', sender: '星云科技 BD', date: '12-18' };
+      const sponsor = { subject: 'Sponsor Proposal for Agent Browser CLI', sender: 'Acme Cloud', date: '12-20' };
+      const last = { subject: '年终代理渠道合作方案', sender: '云帆网络', date: '12-22' };
+      assert.deepEqual(extOut, [first, sponsor, last]);
+      const q = i % 2 === 0 ? '合作' : 'sponsor';
+      const searchSteps = [
+        { action: 'fill', target: '#search-input', value: q, deep: true },
+        { action: 'click', target: '#search-btn', deep: true, wait_change: '.mail-list', wait_timeout: 5 },
+        { action: 'wait', selector: '.mail-item, .empty-result', deep: true },
+        {
+          action: 'extract',
+          target: '.mail-item',
+          deep: true,
+          fields: { subject: '.subject', sender: '.sender' },
+          filter: { field: 'subject', contains_any: ['赞助', '合作', 'sponsor'], exclude: '退订', ignore_case: true },
+          limit: 5
+        }
+      ];
+      const searchOut = JSON.parse(measure(i, 'Shadow DOM 搜索+等待+过滤(1次batch)', 'batch', '--compact', '--tab', shadowTab, JSON.stringify(searchSteps)));
+      const expected = q === '合作' ? [first, last] : [sponsor];
+      assert.deepEqual(searchOut, expected.map(({ subject, sender }) => ({ subject, sender })), `搜索结果错误：${q}`);
+      // 还原全部列表供下一轮稳定提取
+      const reset = JSON.parse(cli('batch', '--compact', '--tab', shadowTab, JSON.stringify([
+        { action: 'click', target: '#reset-btn', deep: true, wait_change: '.mail-list', wait_timeout: 5 },
+        ...extSteps
+      ])));
+      assert.deepEqual(reset, extOut, '重置后没有恢复原始列表');
+    }
   }
   for (const [name, values] of samples) {
     values.sort((a, b) => a - b);
@@ -96,9 +162,12 @@ try {
     const p95 = values[Math.ceil(values.length * 0.95)-1];
     console.log(`${name}  中位数 ${median.toFixed(1)} ms  P95 ${p95.toFixed(1)} ms  范围 ${values[0].toFixed(1)}–${values.at(-1).toFixed(1)} ms`);
   }
+  const timed = cliWithStderr('exec', '--fast', '--raw', '--timings', '--tab', tab, 'return document.title');
+  console.log('\n单次 --timings 采样 (exec --fast --raw):' + timed.stderr);
 } finally {
   for (const tab of tabs) {
     const result = JSON.parse(cli('close', '--tab', tab));
     if (!result.ok) console.error(`测试标签 ${tab} 关闭失败`, result.error);
   }
+  await fixtures.close();
 }

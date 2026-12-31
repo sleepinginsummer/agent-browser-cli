@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>影域邮箱 - 真实办公 Shadow DOM 测试页</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; margin: 20px; background: #f6f7f9; }
+  </style>
+</head>
+<body>
+  <mail-app id="mail-app"></mail-app>
+  <script>
+    const MAILS = [
+      ...Array.from({ length: 14 }, (_, i) => ({
+        id: `m-${i + 1}`,
+        subject: `每周研发同步纪要 #${i + 1}`,
+        sender: `研发团队 ${i + 1}`,
+        date: `12-${String(i + 1).padStart(2, '0')}`,
+        body: `本周迭代进展正常，无阻塞项（编号 ${i + 1}）。`
+      })),
+      {
+        id: 'm-15',
+        subject: '商务合作与住宅代理赞助邀约',
+        sender: '星云科技 BD',
+        date: '12-18',
+        body: '您好，我们希望洽谈开源项目年度赞助与商务合作，预算 3000 USD，请联系 bd@nebula.example。'
+      },
+      {
+        id: 'm-16',
+        subject: '合作推广退订确认通知',
+        sender: 'noreply@mailer.example',
+        date: '12-19',
+        body: '您已成功退订合作推广邮件列表。'
+      },
+      {
+        id: 'm-17',
+        subject: 'Sponsor Proposal for Agent Browser CLI',
+        sender: 'Acme Cloud',
+        date: '12-20',
+        body: 'Hi team, we would love to discuss a Q1 sponsor package ($5,000) for your open source repo.'
+      },
+      {
+        id: 'm-18',
+        subject: '系统安全登录提醒',
+        sender: '安全中心',
+        date: '12-21',
+        body: '检测到您的账号在常用设备登录。'
+      },
+      {
+        id: 'm-19',
+        subject: '年终代理渠道合作方案',
+        sender: '云帆网络',
+        date: '12-22',
+        body: '附上住宅代理与 SDK 联合合作方案，欢迎回复确认对接时间。'
+      }
+    ];
+
+    class MailRow extends HTMLElement {
+      set mail(data) {
+        this._data = data;
+        if (!this.shadowRoot) this.attachShadow({ mode: 'open' });
+        this.shadowRoot.innerHTML = `
+          <style>
+            .mail-item { display: flex; gap: 12px; padding: 10px 12px; border-bottom: 1px solid #e5e7eb; cursor: pointer; background: #fff; }
+            .mail-item:hover { background: #f0f7ff; }
+            .subject { font-weight: 600; flex: 1; }
+            .sender { color: #4b5563; width: 160px; }
+            .date { color: #9ca3af; width: 60px; text-align: right; }
+          </style>
+          <div class="mail-item" data-id="${data.id}" role="button" tabindex="0">
+            <span class="subject"></span>
+            <span class="sender"></span>
+            <span class="date"></span>
+          </div>
+        `;
+        this.shadowRoot.querySelector('.subject').textContent = data.subject;
+        this.shadowRoot.querySelector('.sender').textContent = data.sender;
+        this.shadowRoot.querySelector('.date').textContent = data.date;
+        this.shadowRoot.querySelector('.mail-item').addEventListener('click', () => {
+          this.dispatchEvent(new CustomEvent('open-mail', { detail: data, bubbles: true, composed: true }));
+        });
+      }
+    }
+    customElements.define('mail-row', MailRow);
+
+    class MailApp extends HTMLElement {
+      connectedCallback() {
+        const root = this.attachShadow({ mode: 'open' });
+        root.innerHTML = `
+          <style>
+            .shell { max-width: 920px; margin: 0 auto; background: #fff; border-radius: 10px; box-shadow: 0 2px 10px rgba(0,0,0,.06); overflow: hidden; }
+            .toolbar { display: flex; gap: 8px; padding: 14px; border-bottom: 1px solid #e5e7eb; background: #fafafa; }
+            input { flex: 1; padding: 8px 10px; border: 1px solid #d1d5db; border-radius: 6px; }
+            button { padding: 8px 14px; border: 0; border-radius: 6px; background: #2563eb; color: #fff; cursor: pointer; }
+            .status { padding: 8px 14px; font-size: 13px; color: #6b7280; background: #f9fafb; border-bottom: 1px solid #e5e7eb; }
+            .mail-list { min-height: 120px; }
+            .empty-result { padding: 24px; text-align: center; color: #6b7280; }
+            .detail { padding: 16px; border-top: 2px solid #e5e7eb; display: none; }
+            .detail.open { display: block; }
+            textarea { width: 100%; min-height: 70px; margin-top: 8px; padding: 8px; box-sizing: border-box; }
+            .reply-status { margin-top: 8px; color: #059669; font-weight: 600; }
+          </style>
+          <div class="shell">
+            <div class="toolbar">
+              <input id="search-input" type="text" placeholder="搜索邮件主题、发件人或正文" aria-label="搜索邮件">
+              <button id="search-btn" type="button">搜索</button>
+              <button id="reset-btn" type="button">重置</button>
+            </div>
+            <div class="status" id="list-status">共 19 封邮件</div>
+            <div class="mail-list"></div>
+            <div class="detail" id="detail-pane">
+              <h3 class="detail-subject"></h3>
+              <p class="detail-body"></p>
+              <textarea id="reply-box" placeholder="输入回复内容"></textarea>
+              <button id="send-reply" type="button">发送回复</button>
+              <div class="reply-status" id="reply-status"></div>
+            </div>
+          </div>
+        `;
+        this._list = root.querySelector('.mail-list');
+        this._status = root.querySelector('#list-status');
+        this._input = root.querySelector('#search-input');
+        this._detail = root.querySelector('#detail-pane');
+        this._render(MAILS);
+        window.reportMailStep?.('opened');
+
+        const doSearch = () => {
+          const q = this._input.value.trim().toLowerCase();
+          this._status.textContent = '搜索中...';
+          setTimeout(() => {
+            const matched = !q
+              ? MAILS
+              : MAILS.filter(m =>
+                  m.subject.toLowerCase().includes(q) ||
+                  m.sender.toLowerCase().includes(q) ||
+                  m.body.toLowerCase().includes(q)
+                );
+            this._render(matched);
+            if (q === '合作') window.reportMailStep?.('search');
+            if (q === 'xyz999' && !matched.length) window.reportMailStep?.('empty');
+            this._status.textContent = `找到 ${matched.length} 封邮件`;
+          }, 50);
+        };
+
+        root.querySelector('#search-btn').addEventListener('click', doSearch);
+        root.querySelector('#reset-btn').addEventListener('click', () => {
+          this._input.value = '';
+          this._render(MAILS);
+          this._status.textContent = `共 ${MAILS.length} 封邮件`;
+        });
+        this._input.addEventListener('keydown', e => {
+          if (e.key === 'Enter') doSearch();
+        });
+        root.addEventListener('open-mail', e => {
+          const m = e.detail;
+          this._selected = m.id;
+          this._detail.classList.add('open');
+          root.querySelector('.detail-subject').textContent = `${m.subject} (${m.sender})`;
+          root.querySelector('.detail-body').textContent = m.body;
+          root.querySelector('#reply-box').value = '';
+          root.querySelector('#reply-status').textContent = '';
+        });
+        root.querySelector('#send-reply').addEventListener('click', () => {
+          const text = root.querySelector('#reply-box').value.trim();
+          root.querySelector('#reply-status').textContent = text ? `回复已发送：${text}` : '请输入回复内容';
+          if (this._selected === 'm-15' && text === '收到，欢迎进一步沟通') window.reportMailStep?.('reply');
+        });
+      }
+
+      _render(items) {
+        this._list.innerHTML = '';
+        if (!items.length) {
+          const empty = document.createElement('div');
+          empty.className = 'empty-result';
+          empty.textContent = '未找到相关邮件';
+          this._list.appendChild(empty);
+          return;
+        }
+        for (const m of items) {
+          const row = document.createElement('mail-row');
+          row.mail = m;
+          this._list.appendChild(row);
+        }
+      }
+    }
+    customElements.define('mail-app', MailApp);
+  </script>
+</body>
+</html>

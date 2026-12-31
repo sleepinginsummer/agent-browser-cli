@@ -7,6 +7,22 @@ description: 使用 agent-browser-cli 操作真实 Chrome，按语义定位、�
 
 在用户指定范围内直接打开链接、浏览和读取，无需另行确认。提交、删除或修改状态前核对授权，范围不清时先问。只返回任务需要的内容，避免输出凭据和大段页面源码。daemon 按需启动，不必先查状态。
 
+## 高频任务决策表
+
+| 任务 | 优先使用 |
+|---|---|
+| 获取页面标题、URL 或少量 JSON 数据 | `exec --fast --compact` |
+| 获取纯文本 / 多行文本（不要 JSON 转义） | `exec --fast --raw` |
+| 查找按钮、输入框等控件 | `find --compact` |
+| 普通查询找不到控件（Shadow DOM / 同源 iframe） | `find --deep --compact` |
+| 连续执行多个已知操作 | `batch --compact` |
+| 一次读取多条结构化数据 | `batch` 里的 `extract`（配合 `fields` / `filter`） |
+| 搜索后等结果变化并提取 | `batch`：`fill` → `click`/`press`（`wait_change` 或 `wait_response`）→ `wait` → `extract` |
+| 点击后确认接口成功 | `click --wait-response` + `--expect-json` |
+| 提交类操作防止重复执行 | `batch --request-id` + `result` 查询回执 |
+
+核心原则：已知所有步骤时优先合并成一次 `batch`；只需最终结果时加 `--compact`；只读轻量查询优先 `exec --fast`；普通定位失败时检查 `--deep`（开放 Shadow DOM / 同源 iframe）和跨域 `frames`；能在浏览器侧过滤的数据尽量不要全量返回；有副作用的提交动作必须保留校验或回执。
+
 ## 选页和执行
 
 已知目标时直接用 `--tab "$key"`。多浏览器或标签号重复时用完整 session_key，或用 `--browser` 和 `--profile` 限定范围。没有匹配时不要换页猜测。新页用 open 返回的 opened_session_key。具名选项可放在命令前后或子命令之间，位置参数保持原顺序。
@@ -49,7 +65,7 @@ agent-browser-cli batch --tab "$key" --request-id "$rid" '[
 agent-browser-cli result "$rid"
 ```
 
-只读提取示例 `batch '[{"action":"extract","target":"article","fields":{"name":".title","price":".price"},"limit":3}]' --compact`。
+只读提取示例 `batch '[{"action":"extract","target":"article","deep":true,"fields":{"name":".title","price":".price"},"filter":{"field":"name","contains_any":["赞助","合作"],"exclude":"退订","ignore_case":true},"limit":3}]' --compact`。`extract.filter` 支持字段：`contains`、`contains_any`、`exclude`、`ignore_case`、`field`（仅配合 `fields`，省略时跨所有字段匹配），均先过滤再按 `limit` 截断。Shadow DOM 中点击自定义组件时，优先 `find --deep` 或直接定位内层可点击元素，不要只点外层宿主标签。
 
 检查 ok、completed 和 failed_step。点击已派发后，校验失败、超时或断连都可能已产生业务效果。先查回执和页面状态，禁止盲目重试。
 

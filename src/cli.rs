@@ -8,6 +8,7 @@ use clap::{Args, Parser, Subcommand};
 use fs2::FileExt;
 use reqwest::blocking::Client;
 use serde_json::{json, Value};
+use std::cell::RefCell;
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -37,12 +38,120 @@ fn request_wait_secs(timeout: f64, stages: f64, extra: f64) -> f64 {
     timeout * stages + extra + REQUEST_GRACE_SECS
 }
 
+/// 分阶段耗时记录器（仅开启 --timings 时生效，输出到 stderr，不干扰 stdout）
+struct TimingRecorder {
+    started: Instant,
+    cli_init_ms: f64,
+    health_check_ms: f64,
+    daemon_request_ms: f64,
+    daemon_handle_ms: f64,
+    bridge_roundtrip_ms: f64,
+    last_work_end: Instant,
+}
+
+impl TimingRecorder {
+    fn new(started: Instant) -> Self {
+        let now = Instant::now();
+        Self {
+            started,
+            cli_init_ms: started.elapsed().as_secs_f64() * 1000.0,
+            health_check_ms: 0.0,
+            daemon_request_ms: 0.0,
+            daemon_handle_ms: 0.0,
+            bridge_roundtrip_ms: 0.0,
+            last_work_end: now,
+        }
+    }
+
+    fn format_report(&self) -> String {
+        let total_ms = self.started.elapsed().as_secs_f64() * 1000.0;
+        let output_ms = self.last_work_end.elapsed().as_secs_f64() * 1000.0;
+        let mut out = String::from("\n[timing]\n");
+        out.push_str(&format!(
+            "  {:<18}{:>6.2} ms\n",
+            "cli_init", self.cli_init_ms
+        ));
+        if self.health_check_ms > 0.0 {
+            out.push_str(&format!(
+                "  {:<18}{:>6.2} ms\n",
+                "health_check", self.health_check_ms
+            ));
+        }
+        if self.daemon_request_ms > 0.0 {
+            out.push_str(&format!(
+                "  {:<18}{:>6.2} ms\n",
+                "daemon_request", self.daemon_request_ms
+            ));
+            if self.daemon_handle_ms > 0.0 {
+                out.push_str(&format!(
+                    "    {:<16}{:>6.2} ms\n",
+                    "daemon_handle", self.daemon_handle_ms
+                ));
+            }
+            if self.bridge_roundtrip_ms > 0.0 {
+                out.push_str(&format!(
+                    "    {:<16}{:>6.2} ms\n",
+                    "bridge_roundtrip", self.bridge_roundtrip_ms
+                ));
+            }
+        }
+        out.push_str(&format!("  {:<18}{:>6.2} ms\n", "output", output_ms));
+        out.push_str(&format!("  {:<18}{:>6.2} ms", "total", total_ms));
+        out
+    }
+}
+
+thread_local! {
+    static TIMINGS: RefCell<Option<TimingRecorder>> = const { RefCell::new(None) };
+}
+
+fn enable_timings(started: Instant) {
+    TIMINGS.with(|slot| {
+        *slot.borrow_mut() = Some(TimingRecorder::new(started));
+    });
+}
+
+fn record_health_timing(elapsed: Duration) {
+    TIMINGS.with(|slot| {
+        if let Some(rec) = slot.borrow_mut().as_mut() {
+            rec.health_check_ms += elapsed.as_secs_f64() * 1000.0;
+            rec.last_work_end = Instant::now();
+        }
+    });
+}
+
+fn record_request_timing(elapsed: Duration, daemon_ms: Option<f64>, bridge_ms: Option<f64>) {
+    TIMINGS.with(|slot| {
+        if let Some(rec) = slot.borrow_mut().as_mut() {
+            rec.daemon_request_ms += elapsed.as_secs_f64() * 1000.0;
+            if let Some(ms) = daemon_ms {
+                rec.daemon_handle_ms += ms;
+            }
+            if let Some(ms) = bridge_ms {
+                rec.bridge_roundtrip_ms += ms;
+            }
+            rec.last_work_end = Instant::now();
+        }
+    });
+}
+
+fn flush_timings() {
+    TIMINGS.with(|slot| {
+        if let Some(rec) = slot.borrow_mut().take() {
+            eprintln!("{}", rec.format_report());
+        }
+    });
+}
+
 #[derive(Debug, Parser)]
 #[command(name = "agent-browser-cli", version)]
 pub struct Cli {
     /// 限定到指定任务创建的标签页
     #[arg(long, global = true)]
     task: Option<String>,
+    /// 在 stderr 输出各阶段耗时统计（默认关闭，不改变 stdout）
+    #[arg(long, global = true)]
+    timings: bool,
     #[command(subcommand)]
     command: CommandKind,
 }
@@ -178,6 +287,9 @@ struct ClickArgs {
     /// 点击后等待页面 URL 包含指定子串
     #[arg(long)]
     wait_url: Option<String>,
+    /// 点击前监听目标区域，等待元素、文本或属性变化（--deep 可进入开放的 Shadow DOM）
+    #[arg(long)]
+    wait_change: Option<String>,
     /// 点击后等待当前标签页打开的新标签页
     #[arg(long)]
     wait_new_tab: bool,
@@ -193,6 +305,9 @@ struct WaitArgs {
     change: Option<String>,
     #[arg(long, alias = "target")]
     selector: Option<String>,
+    /// 递归进入开放 Shadow DOM 查询 --selector、--change 或 --text
+    #[arg(long, conflicts_with_all = ["frame", "url", "js", "response"])]
+    deep: bool,
     #[arg(long)]
     text: Option<String>,
     /// URL 子串
@@ -225,12 +340,13 @@ struct WaitArgs {
   select  {"action":"select","target":"#city","value":"sh"}  匹配 option.value
   check   {"action":"check","target":"#agree","checked":true}
   click   {"action":"click","target":"#save","ensure":true,"wait_response":"POST /api/save","expect_json":{"success":true},"expect_text":"保存成功","wait_timeout":10}
-  click 还支持 wait_url 和 wait_new_tab，先注册监听再点击。
-  wait    {"action":"wait","selector":"#result","text":"完成"}
+  click 还支持 wait_url、wait_change 和 wait_new_tab。click 和 press 会在动作前注册 wait_change，首次变化后返回，不保证数据已加载完成。
+  wait    {"action":"wait","selector":"#result","text":"完成","deep":true}
   assert  {"action":"assert","target":"#total","equals":"100"}
-  text    {"action":"text","target":"#result"}
-  extract {"action":"extract","target":"article","fields":{"name":".name","price":".price"},"limit":3}
-  press   {"action":"press","key":"Enter"}
+  text    {"action":"text","target":"#result","deep":true}
+  extract {"action":"extract","target":"article","deep":true,"fields":{"name":".name","price":".price"},"filter":{"field":"name","contains_any":["赞助","合作"],"exclude":"退订","ignore_case":true},"limit":3}
+  extract.filter 可选字段：contains、contains_any（数组）、exclude、ignore_case（布尔）、field（仅配合 fields；省略时跨全部字段匹配）；先过滤再应用 limit。
+  press   {"action":"press","key":"Enter","wait_change":".list","wait_timeout":5}
   scroll  {"action":"scroll","y":500}
   hover   {"action":"hover","target":"#help"}
   find    {"action":"find","role":"button","name":"保存"}
@@ -255,12 +371,21 @@ struct BatchArgs {
     compact: bool,
 }
 #[derive(Debug, Args)]
+#[command(after_help = r##"常用组合示例：
+  轻量查询（JSON）   agent-browser-cli exec --fast --compact 'return document.title'
+  轻量纯文本输出     agent-browser-cli exec --fast --raw 'return document.title'
+  多行脚本从 stdin   agent-browser-cli exec --fast --raw --stdin <<'EOF'
+                     return Array.from(document.querySelectorAll('h2'), n => n.innerText).join('\n');
+                     EOF"##)]
 struct ExecArgs {
     /// 直接执行异步 JS 函数体，需显式 return，不监控弹窗或新标签页
     #[arg(long, conflicts_with_all = ["monitor", "wait_js"])]
     fast: bool,
     #[arg(long)]
     compact: bool,
+    /// 仅输出 JS 返回值：字符串按纯文本输出，其余类型输出紧凑 JSON；需配合 --fast
+    #[arg(long, requires = "fast", conflicts_with = "compact")]
+    raw: bool,
     #[arg(default_value = "")]
     script: String,
     #[arg(long)]
@@ -666,7 +791,7 @@ struct ProfileLabelClearArgs {
     timeout: f64,
 }
 
-pub fn run() -> Result<()> {
+pub fn run_with_start(process_start: Instant) -> Result<()> {
     let cli = match Cli::try_parse_from(env::args_os()) {
         Ok(cli) => cli,
         Err(error) if !error.use_stderr() => error.exit(),
@@ -675,6 +800,15 @@ pub fn run() -> Result<()> {
             std::process::exit(error.exit_code());
         }
     };
+    if cli.timings {
+        enable_timings(process_start);
+    }
+    let result = run_cli(cli);
+    flush_timings();
+    result
+}
+
+fn run_cli(cli: Cli) -> Result<()> {
     let task_name = cli.task.clone();
     if let CommandKind::Capabilities = &cli.command {
         print_json(capabilities_value());
@@ -778,6 +912,7 @@ pub fn run() -> Result<()> {
                 url: args.url,
                 js: args.js,
                 response: args.response,
+                deep: args.deep,
                 stable_ms: args.stable_ms,
                 timeout: Some(args.timeout),
                 interval: args.interval,
@@ -880,7 +1015,15 @@ pub fn run() -> Result<()> {
             if task.is_some() {
                 workflow::strip_new_tabs(&mut response);
             }
-            if args.compact && args.fast && response["ok"] == true {
+            if args.raw && args.fast {
+                if response["ok"] == true {
+                    println!("{}", format_exec_raw(&response["result"]["js_return"]));
+                } else {
+                    print_json(response);
+                    flush_timings();
+                    std::process::exit(1);
+                }
+            } else if args.compact && args.fast && response["ok"] == true {
                 println!("{}", response["result"]["js_return"]);
             } else if args.compact {
                 println!("{response}");
@@ -965,6 +1108,7 @@ pub fn run() -> Result<()> {
                 expect_text,
                 expect_json,
                 wait_url,
+                wait_change,
                 wait_new_tab,
             } = args;
             let match_request = match_request
@@ -992,6 +1136,12 @@ pub fn run() -> Result<()> {
             {
                 return Err(anyhow!("--wait-url 不能为空"));
             }
+            if wait_change
+                .as_deref()
+                .is_some_and(|value| value.trim().is_empty())
+            {
+                return Err(anyhow!("--wait-change 不能为空"));
+            }
             let response = run_target_command(
                 "/click",
                 TARGET_MONITOR_STAGES,
@@ -1002,7 +1152,9 @@ pub fn run() -> Result<()> {
                     expect_text,
                     expect_json,
                     wait_url,
+                    wait_change,
                     wait_new_tab,
+                    deep: locator.filters.deep,
                 },
                 locator,
             )?;
@@ -1177,6 +1329,7 @@ fn request(method: &str, path: &str, payload: Option<Value>, timeout_secs: f64) 
             request
         }
     };
+    let req_started = Instant::now();
     let response = match method {
         "GET" => with_token(client.get(url)).send()?,
         "POST" => with_token(client.post(url))
@@ -1184,7 +1337,21 @@ fn request(method: &str, path: &str, payload: Option<Value>, timeout_secs: f64) 
             .send()?,
         _ => return Err(anyhow!("不支持的 HTTP 方法: {method}")),
     };
-    Ok(response.json()?)
+    let daemon_ms = response
+        .headers()
+        .get(server::TIMING_DAEMON_MS_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<f64>().ok());
+    let bridge_ms = response
+        .headers()
+        .get(server::TIMING_BRIDGE_MS_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<f64>().ok());
+    let body: Value = response.json()?;
+    if path != "/health" {
+        record_request_timing(req_started.elapsed(), daemon_ms, bridge_ms);
+    }
+    Ok(body)
 }
 
 /// 端口上有没有人监听。只看端口、不看 token：daemon 可能在跑但拒绝当前 token，
@@ -1233,7 +1400,9 @@ fn ensure_api_access() -> Result<()> {
 }
 
 fn ensure_server() -> Result<()> {
+    let started = Instant::now();
     if health_running() {
+        record_health_timing(started.elapsed());
         return Ok(());
     }
     let lock_path = project_dir().join(".agent-browser-cli.lock");
@@ -1246,6 +1415,7 @@ fn ensure_server() -> Result<()> {
     lock.lock_exclusive()?;
     let result = ensure_server_locked();
     let _ = lock.unlock();
+    record_health_timing(started.elapsed());
     result
 }
 
@@ -1397,6 +1567,13 @@ fn compact_snapshot(result: &Value) -> String {
     }
     out
 }
+fn format_exec_raw(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    }
+}
+
 fn print_json(value: Value) {
     println!(
         "{}",
@@ -2036,7 +2213,9 @@ fn run_target_command(
         expect_text,
         expect_json,
         wait_url,
+        wait_change,
         wait_new_tab,
+        deep: _,
     } = checks;
     let path = locate::action_path(path, &args.target, &locator)?;
     // 独立路由让旧 daemon 明确拒绝请求，避免忽略校验后直接点击。
@@ -2053,6 +2232,7 @@ fn run_target_command(
                 "expect_text": expect_text,
                 "expect_json": expect_json,
                 "wait_url": wait_url,
+                "wait_change": wait_change,
                 "wait_new_tab": wait_new_tab,
                 "target": args.target,
                 "switch_tab_id": args.tab,
@@ -2341,9 +2521,27 @@ mod tests {
             r#"{"ok":true}"#,
             "--wait-url",
             "/done",
+            "--wait-change",
+            ".list",
             "--wait-new-tab",
         ])
         .unwrap();
+        Cli::try_parse_from(["cli", "wait", "--selector", ".item", "--deep", "--timings"]).unwrap();
+        Cli::try_parse_from(["cli", "wait", "--change", ".list", "--deep"]).unwrap();
+        assert!(Cli::try_parse_from(["cli", "wait", "--url", "/done", "--deep"]).is_err());
+        let mut rec = TimingRecorder::new(Instant::now());
+        rec.health_check_ms = 0.8;
+        rec.daemon_request_ms = 5.4;
+        rec.daemon_handle_ms = 4.1;
+        rec.bridge_roundtrip_ms = 3.1;
+        let report = rec.format_report();
+        assert!(report.contains("[timing]"));
+        assert!(report.contains("cli_init"));
+        assert!(report.contains("health_check"));
+        assert!(report.contains("daemon_request"));
+        assert!(report.contains("daemon_handle"));
+        assert!(report.contains("bridge_roundtrip"));
+        assert!(report.contains("total"));
         assert!(parse_expect_json(r#"{"ok":true}"#).unwrap().is_object());
         assert!(parse_expect_json("[]").is_err());
         assert!(parse_expect_json("not json").is_err());
@@ -2356,12 +2554,22 @@ mod tests {
     #[test]
     fn fast_modes_reject_incompatible_flags() {
         for args in [
-            ["cli", "snapshot", "--viewport", "--details"],
-            ["cli", "exec", "--fast", "--monitor"],
-            ["cli", "snapshot", "--controls", "--viewport"],
+            vec!["cli", "snapshot", "--viewport", "--details"],
+            vec!["cli", "exec", "--fast", "--monitor"],
+            vec!["cli", "exec", "--raw", "return 1"],
+            vec!["cli", "exec", "--fast", "--raw", "--compact", "return 1"],
+            vec!["cli", "snapshot", "--controls", "--viewport"],
         ] {
             assert!(Cli::try_parse_from(args).is_err());
         }
+        Cli::try_parse_from(["cli", "exec", "--fast", "--raw", "return document.title"]).unwrap();
+        assert_eq!(format_exec_raw(&json!("QQ邮箱")), "QQ邮箱");
+        assert_eq!(format_exec_raw(&json!("第一行\n第二行")), "第一行\n第二行");
+        assert_eq!(format_exec_raw(&json!(123)), "123");
+        assert_eq!(format_exec_raw(&json!(true)), "true");
+        assert_eq!(format_exec_raw(&json!(null)), "null");
+        assert_eq!(format_exec_raw(&json!([1, "a"])), r#"[1,"a"]"#);
+        assert_eq!(format_exec_raw(&json!({"k":"v"})), r#"{"k":"v"}"#);
     }
 
     #[test]

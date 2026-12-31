@@ -198,6 +198,20 @@ test('strict locators, nested frames, shadow roots, CDP refs and actionability',
     window.inputs = 0; document.querySelector('#background').oninput = () => window.inputs++`);
   await call('Target.createTarget', {url:'about:blank', background:false});
   assert.equal(await evaluate('document.hidden'), true);
+  // 渲染框架可能在当前任务结束时替换按钮，后台页也必须重新确认目标。
+  const clicked = await evaluate(`(async () => {
+    const calls = [];
+    const old = document.body.appendChild(document.createElement('button'));
+    old.id = 'save'; old.textContent = '保存'; old.onclick = () => calls.push('old');
+    queueMicrotask(() => {
+      const current = old.cloneNode(true);
+      current.onclick = () => calls.push('new');
+      old.replaceWith(current);
+    });
+    await ${locator}({css:'#save', action:'click', ensure:true, waitMs:3500, intervalMs:25}).run();
+    return calls;
+  })()`);
+  assert.deepEqual(clicked, ['new']);
   const result = await Promise.race([
     action({action:'fill', css:'#background', value:'保存一次', waitMs:4000}),
     new Promise(resolve => setTimeout(() => resolve('后台填写超时'), 5000).unref()),

@@ -14,7 +14,9 @@ pub(crate) struct ClickChecks {
     pub expect_text: Option<String>,
     pub expect_json: Option<Value>,
     pub wait_url: Option<String>,
+    pub wait_change: Option<String>,
     pub wait_new_tab: bool,
+    pub deep: bool,
 }
 
 impl ClickChecks {
@@ -28,12 +30,16 @@ impl ClickChecks {
             ("wait_response", &self.wait_response),
             ("expect_text", &self.expect_text),
             ("wait_url", &self.wait_url),
+            ("wait_change", &self.wait_change),
         ] {
             if let Some(value) = value {
                 if value.trim().is_empty() {
                     return Err(anyhow!("click: {name} must not be empty"));
                 }
             }
+        }
+        if self.wait_change.as_deref().is_some_and(is_ref_target) {
+            return Err(anyhow!("click: wait_change requires a CSS selector"));
         }
         if let Some(matched) = &self.match_request {
             if self.wait_response.is_none() {
@@ -83,6 +89,7 @@ impl ClickChecks {
         self.wait_response.is_some()
             || self.expect_text.is_some()
             || self.wait_url.is_some()
+            || self.wait_change.is_some()
             || self.wait_new_tab
     }
 }
@@ -105,6 +112,8 @@ pub(crate) struct WaitCondition {
     pub js: Option<String>,
     #[serde(alias = "wait_response")]
     pub response: Option<String>,
+    #[serde(default)]
+    pub deep: bool,
     pub stable_ms: Option<u64>,
     pub timeout: Option<f64>,
     #[serde(default = "default_wait_interval")]
@@ -184,6 +193,11 @@ impl WaitCondition {
         {
             return Err(anyhow!("wait requires a CSS selector"));
         }
+        if self.deep && (self.url.is_some() || self.js.is_some() || self.response.is_some()) {
+            return Err(anyhow!(
+                "wait: deep only supports selector, change or text conditions"
+            ));
+        }
         if let Some(stable) = self.stable_ms {
             if !(1..=60_000).contains(&stable) {
                 return Err(anyhow!("wait: stable_ms must be between 1 and 60000"));
@@ -227,7 +241,7 @@ impl WaitCondition {
                     json!(url)
                 )
             } else {
-                text_predicate(self.target.as_deref(), self.text.as_deref())
+                text_predicate(self.target.as_deref(), self.text.as_deref(), self.deep)
             };
             observe_with_stability(
                 state,
@@ -236,6 +250,7 @@ impl WaitCondition {
                 timeout,
                 self.interval,
                 self.stable_ms.unwrap_or(0),
+                self.deep,
             )
             .await?
         };
@@ -252,13 +267,19 @@ fn wait_error(err: anyhow::Error) -> anyhow::Error {
         None => err,
     }
 }
-fn text_predicate(target: Option<&str>, text: Option<&str>) -> String {
-    let node = target
-        .map(|s| format!("document.querySelector({})", json!(s)))
-        .unwrap_or_else(|| "document.body".into());
-    match text {
-        Some(text) => format!("() => ({node}?.innerText ?? '').includes({})", json!(text)),
-        None => format!("() => !!{node}"),
+fn text_predicate(target: Option<&str>, text: Option<&str>, deep: bool) -> String {
+    let node = match (target, deep) {
+        (Some(s), true) => format!("__abcDomQuery.queryOne(document, {}, true)", json!(s)),
+        (Some(s), false) => format!("document.querySelector({})", json!(s)),
+        (None, _) => "document.body".into(),
+    };
+    match (text, deep) {
+        (Some(text), true) => format!(
+            "() => __abcDomQuery.readText({node}, true).includes({})",
+            json!(text)
+        ),
+        (Some(text), false) => format!("() => ({node}?.innerText ?? '').includes({})", json!(text)),
+        (None, _) => format!("() => !!{node}"),
     }
 }
 
@@ -279,7 +300,7 @@ pub(super) async fn observe(
     timeout: Duration,
     interval: f64,
 ) -> Result<Value> {
-    observe_with_stability(state, key, predicate, timeout, interval, 0).await
+    observe_with_stability(state, key, predicate, timeout, interval, 0, false).await
 }
 
 async fn observe_with_stability(
@@ -289,6 +310,7 @@ async fn observe_with_stability(
     timeout: Duration,
     interval: f64,
     stable_ms: u64,
+    deep: bool,
 ) -> Result<Value> {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
@@ -296,12 +318,17 @@ async fn observe_with_stability(
         if remaining.is_zero() {
             return Ok(json!({"ok":false,"matched":false,"error":"timeout"}));
         }
-        let expression = format!(
-            "({})({predicate},{},{},{stable_ms})",
+        let body = format!(
+            "({})({predicate},{},{},{stable_ms},{deep})",
             include_str!("wait.js"),
             remaining.as_millis(),
             (interval.max(0.02) * 1000.).min(i32::MAX as f64) as u64
         );
+        let expression = if deep {
+            format!("(() => {{ {DOM_QUERY_JS} return {body}; }})()")
+        } else {
+            body
+        };
         match evaluate_value(state, key, &expression, remaining + Duration::from_secs(1)).await {
             Err(e)
                 if [
@@ -549,6 +576,49 @@ async fn new_tab_result(state: &AppState, key: &str, tab: &Value) -> Result<Valu
     Ok(info)
 }
 
+/// 在触发动作前注册，页面只返回注册结果，避免把列表正文传回并拼入下一次请求。
+async fn arm_change(
+    state: &AppState,
+    key: &str,
+    selector: &str,
+    deep: bool,
+    timeout: Duration,
+) -> Result<Value> {
+    let id = json!(format!("__abc_change_{}", Uuid::new_v4().simple()));
+    let ttl = (timeout.as_millis() + 1000).min(i32::MAX as u128);
+    let script = format!(
+        "(() => {{ {DOM_QUERY_JS} return ({})({}, {ttl}, {}, 0, {deep}, {id}); }})()",
+        include_str!("wait.js"),
+        json!(selector),
+        (default_wait_interval() * 1000.) as u64
+    );
+    if evaluate_value(state, key, &script, timeout).await? != true {
+        return Err(anyhow!("could not arm change observer"));
+    }
+    Ok(id)
+}
+
+async fn cancel_change(state: &AppState, key: &str, id: Option<&Value>) {
+    if let Some(id) = id {
+        // 页面导航后原执行上下文可能已销毁，保留动作本身的错误。
+        let _ = evaluate_value(
+            state,
+            key,
+            &format!("window[{id}]?.cancel()"),
+            Duration::from_secs(1),
+        )
+        .await;
+    }
+}
+
+async fn take_change(state: &AppState, key: &str, id: &Value, wait: Duration) -> Result<()> {
+    let script = format!(
+        "window[{id}]?.take({}) ?? ({{matched:false,error:'change observer expired or page navigated'}})",
+        wait.as_millis().min(i32::MAX as u128)
+    );
+    matched(evaluate_value(state, key, &script, wait + Duration::from_secs(1)).await?)?;
+    Ok(())
+}
 // The trigger future is deliberately not polled until registration succeeds.
 pub(super) async fn checked_click(
     state: &AppState,
@@ -567,6 +637,7 @@ pub(super) async fn checked_click(
     let mut network_id: Option<String> = None;
     let mut tab_wait_id: Option<String> = None;
     let mut text_armed = false;
+    let mut change_id = None;
     let arm_result: Result<()> = async {
         if checks.wait_new_tab || checks.wait_url.is_some() {
             let (kind, url) = if checks.wait_new_tab {
@@ -590,6 +661,9 @@ pub(super) async fn checked_click(
             }
             text_armed = true;
         }
+        if let Some(selector) = checks.wait_change.as_deref() {
+            change_id = Some(arm_change(state, key, selector, checks.deep, timeout).await?);
+        }
         // 网络等待最后注册，尽量靠近点击触发点，避免把点击前的旧请求算进来。
         if let Some(url) = checks.wait_response.as_deref() {
             network_id = Some(
@@ -609,6 +683,7 @@ pub(super) async fn checked_click(
     }
     .await;
     if let Err(err) = arm_result {
+        cancel_change(state, key, change_id.as_ref()).await;
         cleanup_click_waits(
             state,
             key,
@@ -631,6 +706,7 @@ pub(super) async fn checked_click(
     let mut operation = match dispatch.await {
         Ok(value) => value,
         Err(err) => {
+            cancel_change(state, key, change_id.as_ref()).await;
             cleanup_click_waits(
                 state,
                 key,
@@ -647,10 +723,11 @@ pub(super) async fn checked_click(
     let expect_text = checks.expect_text.clone();
     let expect_json = checks.expect_json.clone();
     let wait_url = checks.wait_url.clone();
+    let wait_change = checks.wait_change.clone();
     let wait_new_tab = checks.wait_new_tab;
     let response_id = network_id.clone();
     let tab_armed_id = tab_wait_id.clone();
-    let (received, tab_outcome, text_outcome) = tokio::join!(
+    let (received, tab_outcome, text_outcome, change_outcome) = tokio::join!(
         async {
             if let Some(id) = response_id.as_deref() {
                 return take(state, key, id, wait).await.map(Some);
@@ -675,6 +752,12 @@ pub(super) async fn checked_click(
                     )
                     .await?,
                 )?;
+            }
+            Ok::<_, anyhow::Error>(())
+        },
+        async {
+            if let Some(id) = &change_id {
+                take_change(state, key, id, wait).await?;
             }
             Ok::<_, anyhow::Error>(())
         }
@@ -711,6 +794,12 @@ pub(super) async fn checked_click(
             operation["expected_text"] = json!(text);
         } else {
             text_outcome.map_err(|e| anyhow!("click executed, expect-text: {e}"))?;
+        }
+        if let Some(selector) = wait_change.as_deref() {
+            change_outcome.map_err(|e| anyhow!("click executed, wait-change {selector:?}: {e}"))?;
+            operation["changed"] = json!(selector);
+        } else {
+            change_outcome.map_err(|e| anyhow!("click executed, wait-change: {e}"))?;
         }
         if let Some(expected) = expect_json {
             operation["expected_json"] = expected;

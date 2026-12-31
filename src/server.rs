@@ -167,6 +167,7 @@ struct TargetActionRequest {
     expect_text: Option<String>,
     expect_json: Option<Value>,
     wait_url: Option<String>,
+    wait_change: Option<String>,
     #[serde(default)]
     wait_new_tab: bool,
     target: String,
@@ -526,7 +527,39 @@ async fn require_api_access(
         )
             .into_response();
     }
-    next.run(request).await
+    let started = Instant::now();
+    let bridge_us = Arc::new(AtomicU64::new(0));
+    let mut response = BRIDGE_TIMING_US
+        .scope(Arc::clone(&bridge_us), next.run(request))
+        .await;
+    let daemon_ms = started.elapsed().as_secs_f64() * 1000.0;
+    if let Ok(val) = axum::http::HeaderValue::from_str(&format!("{daemon_ms:.2}")) {
+        response.headers_mut().insert(TIMING_DAEMON_MS_HEADER, val);
+    }
+    let bridge_total_us = bridge_us.load(Ordering::Relaxed);
+    if bridge_total_us > 0 {
+        let bridge_ms = bridge_total_us as f64 / 1000.0;
+        if let Ok(val) = axum::http::HeaderValue::from_str(&format!("{bridge_ms:.2}")) {
+            response.headers_mut().insert(TIMING_BRIDGE_MS_HEADER, val);
+        }
+    }
+    response
+}
+
+pub(crate) const TIMING_DAEMON_MS_HEADER: &str = "x-abc-daemon-ms";
+pub(crate) const TIMING_BRIDGE_MS_HEADER: &str = "x-abc-bridge-ms";
+
+tokio::task_local! {
+    static BRIDGE_TIMING_US: Arc<AtomicU64>;
+}
+
+pub(super) fn record_bridge_duration(elapsed: Duration) {
+    let _ = BRIDGE_TIMING_US.try_with(|acc| {
+        acc.fetch_add(
+            elapsed.as_micros().min(u64::MAX as u128) as u64,
+            Ordering::Relaxed,
+        );
+    });
 }
 
 fn validate_api_access(
@@ -2140,6 +2173,7 @@ async fn execute_raw_js_with_session(
     sender
         .send(payload)
         .map_err(|_| anyhow!("浏览器扩展连接已断开"))?;
+    let bridge_started = Instant::now();
     let result = match tokio::time::timeout(timeout, rx).await {
         Ok(Ok(value)) => value,
         Ok(Err(_)) => Err(anyhow!("执行结果通道已关闭")),
@@ -2170,7 +2204,9 @@ async fn execute_raw_js_with_session(
                 })
             }
         }
-    }?;
+    };
+    record_bridge_duration(bridge_started.elapsed());
+    let result = result?;
     Ok(ExecWithSession {
         result,
         session_key,
@@ -2385,10 +2421,10 @@ async fn click(State(state): State<AppState>, Json(req): Json<TargetActionReques
         match run_target_operation(
             &state,
             OperationKind::Click,
-            req.locator,
+            req.locator.clone(),
             SessionSelector::new(req.switch_tab_id, req.browser, req.profile),
             &req.target,
-            Some(json!({"wait_response":req.wait_response,"match_request":req.match_request,"expect_text":req.expect_text,"expect_json":req.expect_json,"wait_url":req.wait_url,"wait_new_tab":req.wait_new_tab})),
+            Some(json!({"wait_response":req.wait_response,"match_request":req.match_request,"expect_text":req.expect_text,"expect_json":req.expect_json,"wait_url":req.wait_url,"wait_change":req.wait_change,"wait_new_tab":req.wait_new_tab,"deep":req.locator.filters.deep})),
             options,
         )
         .await
@@ -3756,10 +3792,33 @@ async fn batch_cdp_call_partial(
     Ok(response.data.or(response.result).unwrap_or(Value::Null))
 }
 
+pub(super) const DOM_QUERY_JS: &str = include_str!("../assets/dom_query.js");
+
+pub(super) fn selector_expression(selector: &str, deep: bool) -> Result<String> {
+    let quoted = serde_json::to_string(selector)?;
+    if deep {
+        Ok(format!(
+            "(() => {{ {DOM_QUERY_JS} return __abcDomQuery.queryOne(document, {quoted}, true); }})()"
+        ))
+    } else {
+        Ok(format!("document.querySelector({quoted})"))
+    }
+}
+
 async fn resolve_target_object(
     state: &AppState,
     tab_id: &str,
     target: &str,
+    timeout: Duration,
+) -> Result<String> {
+    resolve_target_object_with_deep(state, tab_id, target, false, timeout).await
+}
+
+async fn resolve_target_object_with_deep(
+    state: &AppState,
+    tab_id: &str,
+    target: &str,
+    deep: bool,
     timeout: Duration,
 ) -> Result<String> {
     if is_ref_target(target) {
@@ -3788,6 +3847,8 @@ async fn resolve_target_object(
         }
         let object_id = format!("__backend:{}", entry.backend_dom_node_id);
         Ok(object_id)
+    } else if deep {
+        Ok(format!("__deep_selector:{}", target))
     } else {
         Ok(format!("__selector:{}", target))
     }
@@ -3840,11 +3901,12 @@ async fn call_function_resolved(
             timeout,
         )
         .await?
-    } else if let Some(selector) = object_id.strip_prefix("__selector:") {
-        let expression = format!(
-            "document.querySelector({})",
-            serde_json::to_string(selector)?
-        );
+    } else if let Some((selector, deep)) = object_id
+        .strip_prefix("__deep_selector:")
+        .map(|s| (s, true))
+        .or_else(|| object_id.strip_prefix("__selector:").map(|s| (s, false)))
+    {
+        let expression = selector_expression(selector, deep)?;
         batch_cdp_call(
             state,
             tab_id,
@@ -3958,11 +4020,12 @@ async fn dom_mouse_click(
             timeout,
         )
         .await?
-    } else if let Some(selector) = object_id.strip_prefix("__selector:") {
-        let expression = format!(
-            "document.querySelector({})",
-            serde_json::to_string(selector)?
-        );
+    } else if let Some((selector, deep)) = object_id
+        .strip_prefix("__deep_selector:")
+        .map(|s| (s, true))
+        .or_else(|| object_id.strip_prefix("__selector:").map(|s| (s, false)))
+    {
+        let expression = selector_expression(selector, deep)?;
         batch_cdp_call(
             state,
             tab_id,
@@ -4796,7 +4859,17 @@ async fn target_rect(
     target: &str,
     timeout: Duration,
 ) -> Result<RectInfo> {
-    let object_id = resolve_target_object(state, tab_id, target, timeout).await?;
+    target_rect_with_deep(state, tab_id, target, false, timeout).await
+}
+
+async fn target_rect_with_deep(
+    state: &AppState,
+    tab_id: &str,
+    target: &str,
+    deep: bool,
+    timeout: Duration,
+) -> Result<RectInfo> {
+    let object_id = resolve_target_object_with_deep(state, tab_id, target, deep, timeout).await?;
     let script = "function() { this.scrollIntoView({ block: 'center', inline: 'center' }); const r = this.getBoundingClientRect(); return { x: r.x, y: r.y, width: r.width, height: r.height }; }";
     let value = call_function_resolved(state, tab_id, &object_id, script, timeout).await?;
     let rect: RectInfo = serde_json::from_value(value)?;

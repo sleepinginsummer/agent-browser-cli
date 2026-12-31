@@ -87,16 +87,14 @@ test('controls incremental collection skips unchanged transfer and invalidates s
     }
     throw Error('测试页面未就绪');
   };
-  const run = async (opts, pre = '') => {
+  const isolatedWorld = async () => {
     const tree = await call('Page.getFrameTree');
-    const world = await call('Page.createIsolatedWorld', {
-      frameId: tree.frameTree.frame.id,
-      worldName,
-    });
-    const args = `${JSON.stringify(opts)}`;
-    const expression = pre
-      ? `(() => { ${pre}; return (${incrementalSrc})((${controlsSrc}), ${args}); })()`
-      : `(${incrementalSrc})((${controlsSrc}), ${args})`;
+    return call('Page.createIsolatedWorld', {frameId: tree.frameTree.frame.id, worldName});
+  };
+  const collect = opts => `(${incrementalSrc})((${controlsSrc}), ${JSON.stringify(opts)})`;
+  const run = async opts => {
+    const world = await isolatedWorld();
+    const expression = collect(opts);
     const reply = await call('Runtime.evaluate', {
       contextId: world.executionContextId,
       expression,
@@ -208,14 +206,22 @@ test('controls incremental collection skips unchanged transfer and invalidates s
   const viewport = {viewport: true, offset: 0, limit: 100, incremental: true};
   await run(viewport);
   assert.equal((await run(viewport)).header.cached, true);
-  const nestedScroll = await run(viewport, "document.querySelector('#s').scrollTop = 90");
-  assert.equal(nestedScroll.header.cached, undefined);
-  assert.equal((await run(viewport)).header.cached, true);
-  const windowScroll = await run(viewport, 'window.scrollTo(0, 500)');
-  assert.equal(windowScroll.header.cached, undefined);
-  assert.equal((await run(viewport)).header.cached, true);
-  const windowBack = await run(viewport, 'window.scrollTo(0, 0)');
-  assert.equal(windowBack.header.cached, undefined);
+  const {executionContextId} = await isolatedWorld();
+  for (const scroll of ["document.querySelector('#s').scrollTop = 90", 'window.scrollTo(0, 500)', 'window.scrollTo(0, 0)']) {
+    // 两次采集放在同一个浏览器任务内，避免延迟派发的 scroll 事件插入两次 CDP 调用之间。
+    const [first, second] = await evaluate(`(() => {
+      const read = () => ${collect(viewport)}[0];
+      ${scroll};
+      return [read(), read()];
+    })()`, executionContextId);
+    assert.equal(JSON.parse(first).cached, undefined, `${scroll} 后应立即失效`);
+    assert.equal(JSON.parse(second).cached, true, `${scroll} 后同一任务内应复用缓存`);
+
+    // 滚动事件可能再次使缓存失效。等浏览器处理后建立基线，再验证跨调用复用。
+    await evaluate('new Promise(resolve => requestAnimationFrame(resolve))', executionContextId);
+    await run(viewport);
+    assert.equal((await run(viewport)).header.cached, true, `${scroll} 稳定后应复用缓存`);
+  }
 
   // 并发请求不同分页参数时不互相污染；缓存命中仍保留各自的 total/returned。
   const pageConcurrent = '<button>一</button><button>二</button><button>三</button>';

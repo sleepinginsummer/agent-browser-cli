@@ -111,7 +111,8 @@ impl Target {
                 },
             );
         }
-        match tokio::time::timeout(timeout, rx).await {
+        let bridge_started = Instant::now();
+        let outcome = match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(result)) => result?.data.ok_or_else(|| anyhow!("扩展未返回数据")),
             Ok(Err(_)) => Err(anyhow!("执行结果通道已关闭")),
             Err(_) => {
@@ -120,6 +121,8 @@ impl Target {
                 driver.acked.remove(&id);
                 Err(anyhow!("扩展命令 {} 超时", code["cmd"]))
             }
-        }
+        };
+        record_bridge_duration(bridge_started.elapsed());
+        outcome
     }
 }

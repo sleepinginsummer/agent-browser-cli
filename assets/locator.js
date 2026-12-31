@@ -221,6 +221,7 @@
   async function run() {
     const deadline = performance.now() + o.waitMs;
     let previous, last, reason = 'not found';
+    let fastRecheck = true;
     for (;;) {
       const nodes = find();
       if (nodes.length > 1) throw Error(`strict locator matched ${nodes.length} elements, expected 1`);
@@ -248,6 +249,16 @@
       last = rect;
       const remaining = deadline - performance.now();
       if (remaining <= 0) throw Error(`ensure timeout: ${reason}`);
+      // 后台页定时器会被节流。首次可操作时让出一个任务再定位，仍不稳定则按原间隔重试。
+      if (rect && el.ownerDocument.hidden && fastRecheck) {
+        fastRecheck = false;
+        await new Promise(resolve => {
+          const {port1, port2} = new MessageChannel();
+          port1.onmessage = () => { port1.close(); port2.close(); resolve(); };
+          port2.postMessage(null);
+        });
+        continue;
+      }
       await new Promise(resolve => setTimeout(resolve, Math.min(remaining, Math.max(20, o.intervalMs))));
     }
   }

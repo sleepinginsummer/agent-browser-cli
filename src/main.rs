@@ -8,6 +8,7 @@ mod server;
 use anyhow::Result;
 
 fn main() -> Result<()> {
+    let started = std::time::Instant::now();
     // 安装后的原生入口仍支持 npm 启动器的显式二进制覆盖。移除传递的覆盖以防递归。
     #[cfg(unix)]
     if let Some(bin) = std::env::var_os("AGENT_BROWSER_CLI_BIN").filter(|s| !s.is_empty()) {
@@ -27,5 +28,5 @@ fn main() -> Result<()> {
             return Err(error.into());
         }
     }
-    cli::run()
+    cli::run_with_start(started)
 }
