@@ -352,12 +352,16 @@ struct WaitArgs {
   find    {"action":"find","role":"button","name":"保存"}
   snapshot {"action":"snapshot","controls":true}
 同一页顺序执行，失败停止且不回滚。需回执时将提交按钮的 click 放进带唯一 --request-id 的 batch。
-成功时 --compact 只输出最后一步。result ID 的 replayed 表示复用回执，reexecuted=false 表示没有重复执行。"##
+成功时 --compact 只输出最后一步，超大回执被截断时保留状态。result ID 可查进度和最终回执，reexecuted=false 表示没有重复执行。
+失败时 step_execution 指当前步，retryable 指整批。refine_locator 需缩小定位范围，verify_state 先核实业务。daemon 重启后回执丢失。"##
 )]
 struct BatchArgs {
     /// 在当前 daemon 中保留 10 分钟回执，重复请求不重放
     #[arg(long)]
     request_id: Option<String>,
+    /// 在最终回执中附上各步动作名和状态，不记录参数或页面内容
+    #[arg(long, requires = "request_id")]
+    step_summary: bool,
     steps: Option<String>,
     #[arg(long)]
     tab: Option<String>,
@@ -791,6 +795,30 @@ struct ProfileLabelClearArgs {
     timeout: f64,
 }
 
+fn exit_batch_error(error: Value) -> ! {
+    eprintln!("{error}");
+    flush_timings();
+    std::process::exit(1);
+}
+fn parse_batch(input: &str) -> Result<Vec<server::BatchStep>, Value> {
+    let invalid = |error: String| {
+        json!({"ok":false,"error":error,"completed":0,"step_execution":"not_executed",
+            "retryable":true,"next_action":"fix_request"})
+    };
+    let steps: Vec<server::BatchStep> =
+        serde_json::from_str(input).map_err(|err| invalid(err.to_string()))?;
+    if steps.is_empty() {
+        return Err(invalid("batch 至少需要一步操作".into()));
+    }
+    for (index, step) in steps.iter().enumerate() {
+        if let Err(err) = step.validate() {
+            let mut failure = invalid(format!("batch step {}: {err:#}", index + 1));
+            failure["failed_step"] = json!(index + 1);
+            return Err(failure);
+        }
+    }
+    Ok(steps)
+}
 pub fn run_with_start(process_start: Instant) -> Result<()> {
     let cli = match Cli::try_parse_from(env::args_os()) {
         Ok(cli) => cli,
@@ -941,15 +969,17 @@ fn run_cli(cli: Cli) -> Result<()> {
                 Some(value) => value,
                 None => io::read_to_string(io::stdin())?,
             };
-            let steps: Vec<server::BatchStep> = serde_json::from_str(&input)?;
-            if steps.is_empty() {
-                return Err(anyhow!("batch 至少需要一步操作"));
-            }
-            for (index, step) in steps.iter().enumerate() {
-                step.validate()
-                    .with_context(|| format!("batch step {}", index + 1))?;
-            }
+            let steps = parse_batch(&input).unwrap_or_else(|error| exit_batch_error(error));
             ensure_server()?;
+            let mut payload = json!({
+                "switch_tab_id":args.tab, "browser":args.browser, "profile":args.profile,
+                "steps":steps, "timeout":args.timeout,
+                "request_id":args.request_id, "task":task_name,
+            });
+            // 旧 daemon 对原始 JSON 计算指纹，关闭摘要时保留原有请求形状。
+            if args.step_summary {
+                payload["step_summary"] = json!(true);
+            }
             let response = request(
                 "POST",
                 if args.request_id.is_some() {
@@ -957,19 +987,24 @@ fn run_cli(cli: Cli) -> Result<()> {
                 } else {
                     "/batch"
                 },
-                Some(json!({
-                    "switch_tab_id":args.tab, "browser":args.browser, "profile":args.profile,
-                    "steps":steps, "timeout":args.timeout,
-                    "request_id":args.request_id, "task":task_name,
-                })),
+                Some(payload),
                 request_wait_secs(args.timeout, 1.0, 0.0),
-            )?;
+            )
+            .unwrap_or_else(|err| {
+                // HTTP 失败时 daemon 仍可能继续执行，不能把断连当成未提交。
+                let failure = json!({
+                    "ok":false,"status":"unknown","error":err.to_string(),
+                    "request_id":args.request_id,"retryable":false,
+                    "next_action":if args.request_id.is_some() { "poll_result" } else { "verify_state" }
+                });
+                exit_batch_error(failure)
+            });
             if let Some(scope) = &mut task {
                 if response["replayed"] != true {
                     scope.record_batch(&response, &steps)?;
                 }
             }
-            if args.compact && response["ok"] == true {
+            if args.compact && response["ok"] == true && response["result_truncated"] != true {
                 println!("{}", response["result"]["last"]);
             } else {
                 print_json(response);
@@ -2474,6 +2509,37 @@ fn run_save_pdf_command(args: SavePdfArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_preflight_reports_no_side_effects() {
+        for input in ["[]", "invalid", r#"[{"action":"invalid"}]"#] {
+            let failure = parse_batch(input).err().unwrap();
+            assert_eq!(failure["completed"], 0);
+            assert_eq!(failure["next_action"], "fix_request");
+        }
+        let failure = parse_batch(
+            r##"[{"action":"click","target":"#save"},{"action":"wait","url":"x","js":"true"}]"##,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(failure["failed_step"], 2);
+        assert_eq!(failure["step_execution"], "not_executed");
+        assert_eq!(failure["retryable"], true);
+    }
+
+    #[test]
+    fn batch_summary_requires_receipt() {
+        let args = ["abc", "batch", "--step-summary", "[]"];
+        assert!(Cli::try_parse_from(args).is_err());
+        let cli = Cli::try_parse_from(args.into_iter().chain(["--request-id", "one"])).unwrap();
+        assert!(matches!(
+            cli.command,
+            CommandKind::Batch(BatchArgs {
+                step_summary: true,
+                ..
+            })
+        ));
+    }
 
     #[test]
     fn compact_snapshot_keeps_state_and_escapes_untrusted_labels() {

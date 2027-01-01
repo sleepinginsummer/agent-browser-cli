@@ -32,6 +32,87 @@ fn batch_legacy_wire_format_and_new_actions_roundtrip() {
     }
 }
 
+#[tokio::test]
+async fn tracked_batch_survives_disconnect_and_reports_progress_without_reexecution() {
+    let state = test_state();
+    let mut rx = insert_test_session(&mut *state.driver.lock().await, "b", "p", "1");
+    let input = json!({"request_id":"progress","switch_tab_id":"1","step_summary":true,
+        "steps":[{"action":"click","target":"#private"},{"action":"assert","text":"ok"},
+                 {"action":"click","target":"#never"}]});
+    let query = || {
+        receipts::query(
+            State(state.clone()),
+            Json(serde_json::from_value(json!({"request_id":"progress"})).unwrap()),
+        )
+    };
+    assert_eq!(query().await.0["next_action"], "verify_state");
+    let client = tokio::spawn(receipts::submit(State(state.clone()), Json(input.clone())));
+    answer_command(
+        &state,
+        &mut rx,
+        |_| json!({"result":{"value":{"success":true}}}),
+    )
+    .await;
+    let wire: Value = serde_json::from_str(
+        &tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    client.abort();
+    assert!(client.await.unwrap_err().is_cancelled());
+    let progress = query().await.0;
+    assert_eq!(progress["completed"], 1);
+    assert_eq!(progress["current_step"], 2);
+    assert_eq!(progress["total_steps"], 3);
+    assert_eq!(progress["next_action"], "poll_result");
+    let duplicate = receipts::submit(State(state.clone()), Json(input.clone()))
+        .await
+        .0;
+    assert_eq!(duplicate, progress);
+    let pending = state
+        .driver
+        .lock()
+        .await
+        .pending
+        .remove(wire["id"].as_str().unwrap())
+        .unwrap();
+    pending
+        .tx
+        .send(Ok(ExecResult {
+            data: Some(json!({"result":{"value":{"error":"assert failed"}}})),
+            result: None,
+            closed: None,
+            new_tabs: None,
+        }))
+        .unwrap();
+    let saved = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let result = query().await.0;
+            if result["status"] != "running" {
+                break result;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(saved["status"], "failed");
+    assert_eq!(saved["completed"], 1);
+    assert_eq!(saved["failed_step"], 2);
+    assert_eq!(
+        saved["step_summary"],
+        json!([
+            {"step":1,"action":"click","status":"completed"},
+            {"step":2,"action":"assert","status":"failed"},
+            {"step":3,"action":"click","status":"not_executed"}
+        ])
+    );
+    assert_eq!(receipts::submit(State(state), Json(input)).await.0, saved);
+    assert!(rx.try_recv().is_err());
+}
+
 async fn run_steps(steps: Value, replies: Vec<(&str, Value)>) -> Value {
     let state = test_state();
     let mut rx = insert_test_session(&mut *state.driver.lock().await, "b", "p", "1");
@@ -91,16 +172,22 @@ async fn batch_validates_before_writing_and_stops_at_failed_assertion() {
     .await;
     assert_eq!(result["failed_step"], 2);
     assert_eq!(result["completed"], 0);
+    assert_eq!(result["step_execution"], "not_executed");
+    assert_eq!(result["retryable"], true);
+    assert_eq!(result["next_action"], "fix_request");
     let result = run_steps(
         json!([click,{"action":"assert","text":"ok"},click]),
         vec![
-            ("batch", json!([{}, {"result":{"value":{"success":true}}}])),
+            ("cdp", json!({"result":{"value":{"success":true}}})),
             ("cdp", json!({"result":{"value":{"error":"assert failed"}}})),
         ],
     )
     .await;
     assert_eq!(result["failed_step"], 2);
     assert_eq!(result["completed"], 1);
+    assert_eq!(result["step_execution"], "unknown");
+    assert_eq!(result["retryable"], false);
+    assert_eq!(result["next_action"], "verify_state");
     assert_eq!(result["error"], "assert failed");
 }
 
@@ -111,7 +198,7 @@ async fn click_arms_text_before_trigger_and_rejects_unmatched_text() {
             json!([{"action":"click","target":"#save","expect_text":"saved"}]),
             vec![
                 ("cdp", json!({"result":{"value":true}})),
-                ("batch", json!([{}, {"result":{"value":{"success":true}}}])),
+                ("cdp", json!({"result":{"value":{"success":true}}})),
                 (
                     "cdp",
                     json!({"result":{"value":{"matched":matched,"value":matched}}}),
@@ -171,22 +258,27 @@ async fn batch_requires_arm_ack_before_click_and_checks_status() {
     let steps = json!([{"action":"click","target":"#save","wait_response":"/save"}]);
     let result = run_steps(steps.clone(), vec![("arm", json!({}))]).await;
     assert_eq!(result["ok"], false);
+    assert_eq!(result["step_execution"], "not_executed");
+    assert_eq!(result["next_action"], "check_listener");
+    assert_eq!(result["retryable"], true);
     let result = run_steps(
         steps.clone(),
         vec![
             ("arm", Value::Null),
-            ("batch", json!([])),
+            ("cdp", json!({})),
             ("cancel", json!({})),
         ],
     )
     .await;
     assert_eq!(result["ok"], false);
+    assert_eq!(result["step_execution"], "unknown");
+    assert_eq!(result["retryable"], false);
     for status in [201, 500] {
         let result = run_steps(
             steps.clone(),
             vec![
                 ("arm", Value::Null),
-                ("batch", json!([{}, {"result":{"value":{"success":true}}}])),
+                ("cdp", json!({"result":{"value":{"success":true}}})),
                 ("take", json!({"response":{"status":status,"url":"/save"}})),
             ],
         )
@@ -247,6 +339,73 @@ async fn batch_rejects_invalid_click_checks_before_clicking() {
 }
 
 #[tokio::test]
+async fn locator_failure_distinguishes_current_step_from_whole_batch() {
+    let click = json!({"action":"click","target":".item","deep":true});
+    let miss = json!({"result":{"value":{"locatorMiss":3}}});
+    let result = run_steps(json!([click]), vec![("cdp", miss.clone())]).await;
+    assert_eq!(result["matched"], 3);
+    assert_eq!(result["error_code"], "LOCATOR_AMBIGUOUS");
+    assert_eq!(result["step_execution"], "not_executed");
+    assert_eq!(result["next_action"], "refine_locator");
+    assert_eq!(result["retryable"], true);
+
+    let result = run_steps(
+        json!([{"action":"click","target":"#save"},click]),
+        vec![
+            ("cdp", json!({"result":{"value":{"success":true}}})),
+            ("cdp", miss),
+        ],
+    )
+    .await;
+    assert_eq!(result["completed"], 1);
+    assert_eq!(result["step_execution"], "not_executed");
+    assert_eq!(result["next_action"], "verify_state");
+    assert_eq!(result["retryable"], false);
+
+    let absent = json!({"result":{"value":{"locatorMiss":0}}});
+    let result = run_steps(
+        json!([{"action":"click","target":"#missing"}]),
+        vec![("cdp", absent)],
+    )
+    .await;
+    assert_eq!(result["error_code"], "LOCATOR_NOT_FOUND");
+    assert_eq!(result["matched"], 0);
+    assert_eq!(result["step_execution"], "not_executed");
+}
+
+#[tokio::test]
+async fn batch_deadline_remembers_click_while_waiting_for_verification() {
+    let state = test_state();
+    let mut rx = insert_test_session(&mut *state.driver.lock().await, "b", "p", "1");
+    let req = serde_json::from_value(json!({
+        "switch_tab_id":"1","timeout":0.25,
+        "steps":[{"action":"click","target":"#save","wait_response":"/save","wait_timeout":2.0}]
+    }))
+    .unwrap();
+    let run = batch_actions(State(state.clone()), Json(req));
+    let mock = async {
+        answer_command(&state, &mut rx, |cmd| json!({"armed":cmd["id"]})).await;
+        answer_command(&state, &mut rx, |_| {
+            json!({"result":{"value":{"success":true}}})
+        })
+        .await;
+        // 已收到校验请求，故意不应答，触发整批截止时间。
+        let wire = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let msg: Value = serde_json::from_str(&wire).unwrap();
+        let cmd: Value = serde_json::from_str(msg["code"].as_str().unwrap()).unwrap();
+        assert_eq!(cmd["phase"], "take");
+    };
+    let (Json(result), _) = tokio::join!(run, mock);
+    assert_eq!(result["error_code"], "CLICK_VERIFICATION_FAILED");
+    assert_eq!(result["executed"], true);
+    assert_eq!(result["step_execution"], "executed");
+    assert_eq!(result["retryable"], false);
+    assert_eq!(result["next_action"], "verify_state");
+}
+#[tokio::test]
 async fn click_expect_json_passes_expected_and_reports_mismatch_explicitly() {
     let state = test_state();
     let mut rx = insert_test_session(&mut *state.driver.lock().await, "b", "p", "1");
@@ -262,10 +421,10 @@ async fn click_expect_json_passes_expected_and_reports_mismatch_explicitly() {
         assert_eq!(arm["phase"], "arm");
         assert_eq!(arm["expectJson"], json!({"ok": true}));
         let click = answer_command(&state, &mut rx, |_| {
-            json!([{}, {"result":{"value":{"success":true}}}])
+            json!({"result":{"value":{"success":true}}})
         })
         .await;
-        assert_eq!(click["cmd"], "batch");
+        assert_eq!(click["cmd"], "cdp");
         let take = answer_command(&state, &mut rx, |_| {
             json!({
                 "ok":false,
@@ -284,6 +443,8 @@ async fn click_expect_json_passes_expected_and_reports_mismatch_explicitly() {
     assert_eq!(outcome["error_code"],"CLICK_VERIFICATION_FAILED");
     assert_eq!(outcome["executed"],true);
     assert_eq!(outcome["retryable"],false);
+    assert_eq!(outcome["step_execution"], "executed");
+    assert_eq!(outcome["next_action"], "verify_state");
     assert!(error.contains("click executed"), "{error}");
     assert!(error.contains("expect-json"), "{error}");
     assert!(error.contains("does not match"), "{error}");
@@ -307,7 +468,7 @@ async fn click_expect_json_success_keeps_metadata_without_body() {
             json!({"armed": cmd["id"]})
         }).await;
         answer_command(&state, &mut rx, |_| {
-            json!([{}, {"result":{"value":{"success":true}}}])
+            json!({"result":{"value":{"success":true}}})
         })
         .await;
         answer_command(&state, &mut rx, |_| {
@@ -383,7 +544,7 @@ async fn click_wait_url_uses_url_waiter_for_current_tab() {
         assert_eq!(arm["kind"], "url");
         assert_eq!(arm["url"], "/done");
         answer_command(&state, &mut rx, |_| {
-            json!([{}, {"result":{"value":{"success":true}}}])
+            json!({"result":{"value":{"success":true}}})
         })
         .await;
         let take = answer_command(&state, &mut rx, |_| {

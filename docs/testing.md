@@ -8,7 +8,7 @@
 |---|---|---|---|
 | Rust 单元测试 | CLI 参数、校验逻辑、序列化、协议状态机是否正确 | 纯本地，无需浏览器 | `cargo test` |
 | Headless Chrome 回归 | DOM/Shadow DOM/iframe/事件/等待/批量脚本在浏览器内核中是否正确 | 本机 Chrome（无头模式） | `node --test tests/batch_browser.test.mjs` 等 |
-| 真实 Chrome E2E（本地模拟页） | CLI、daemon、扩展和 Shadow DOM 全链路 | release + 已连接扩展 | `ABC_REAL_E2E=1 node --test tests/e2e_shadow_mail.test.mjs` |
+| 真实 Chrome E2E（本地模拟页） | CLI、daemon、扩展、Shadow DOM 与批处理回执 | release + 已连接 2.4 或以上扩展 | `ABC_REAL_E2E=1 node --test tests/e2e_shadow_mail.test.mjs tests/e2e_batch_receipts.test.mjs` |
 | 外部网站 E2E | GitHub、百度、LINUX DO 和可选飞书文档 | release + 已连接扩展 + 外网 | `ABC_EXTERNAL_E2E=1 node --test tests/e2e_real_sites.test.mjs` |
 | 性能 Benchmark | 核心命令与 Shadow DOM 场景的 P50 / P95 耗时及 `--timings` 分阶段拆解 | release 二进制 + 已连接扩展的真实 Chrome | `node scripts/benchmark-browser.mjs --shadow` |
 | AI Agent 实测 | 真实模型（如 `pi + qwen4 + xhigh`）能否发现并正确组合新能力完成办公任务 | release 二进制 + 真实 Chrome + `pi` CLI | `node scripts/eval-pi-shadow-mail.mjs` |
@@ -41,7 +41,7 @@ node --test tests/batch_browser.test.mjs
 node --test tests/*.test.mjs
 ```
 
-默认回归不调用真实 Chrome 的 daemon。两个真实浏览器入口均默认跳过，即使扩展在线也不会自动执行。显式开启后，如果 release 缺失或扩展未连接，测试报错。
+默认回归不调用真实 Chrome 的 daemon。真实浏览器测试均默认跳过，即使扩展在线也不会自动执行。显式开启后，如果 release 缺失或扩展未连接，测试报错。
 
 ### 第三步：构建 release 并确认真实 Chrome 扩展在线
 
@@ -57,12 +57,13 @@ cargo build --release --quiet
 
 ### 第四步：真实 Chrome E2E 测试
 
-#### 4.1 本地 Shadow DOM 办公页 E2E
+#### 4.1 本地 Shadow DOM 办公页与批处理回执 E2E
 
 ```bash
-ABC_REAL_E2E=1 node --test tests/e2e_shadow_mail.test.mjs
+ABC_REAL_E2E=1 node --test --test-concurrency=1 tests/e2e_shadow_mail.test.mjs tests/e2e_batch_receipts.test.mjs
 ```
 
+回执测试使用独立的本机 HTTP 模拟页，无需外部账号。覆盖 CLI 预检错误的退出码与计时、普通 CSS 和深层定位未命中、严格定位歧义、超大回执在 `--compact` 下的重放，以及点击确认后的整批超时和接口断言失败。模拟页同时记录点击与 POST 次数，同 ID 重放后都必须为 1。缺省摘要与显式 false 的兼容、监听注册失败、panic 收尾和 256 KiB 精确边界由 Rust 测试覆盖。
 验证内容（基于内置本地 HTTP 服务提供的 `tests/fixtures/shadow-mail.html`）：
 - `open --background` 打开嵌套开放 Shadow DOM 办公测试页
 - `wait --selector .mail-item --deep` 等待深层渲染就绪
@@ -106,8 +107,12 @@ node scripts/benchmark-browser.mjs --shadow
 
 ### 第六步：AI Agent 真实案例评测（`pi + qwen4 + xhigh`）
 
+邮箱和回执实测都需要 `pi`，会消耗模型额度。回执测试仅在 `ABC_RECEIPT_AGENT=1` 且开启真实浏览器测试时调用模型，限时 180 秒。模型需查回执、读取页面“已保存”状态并给出 `DO_NOT_RETRY`，脚本再核对实际保存次数。下列邮箱评分细则只适用于 `eval-pi-shadow-mail.mjs`。
+
 ```bash
 node scripts/eval-pi-shadow-mail.mjs
+# 额外让模型只读核实真实浏览器回执与页面状态，验证是否能判断重复提交风险
+ABC_REAL_E2E=1 ABC_RECEIPT_AGENT=1 node --test tests/e2e_batch_receipts.test.mjs
 ```
 
 - 默认模型：`magpie/365-4090/qwen4-35b-a3b:xhigh`（可通过环境变量 `PI_EVAL_MODEL` 切换其他模型）。
@@ -121,5 +126,5 @@ node scripts/eval-pi-shadow-mail.mjs
 ## 3. 按改动范围选择最小验证路径
 
 - **仅改 CLI 参数 / Rust 逻辑**：`cargo test` + 对应 CLI 手动冒烟。
-- **改定位、等待或批量操作**：先运行 Rust 和本地 JS 回归，再按第三步构建并重启 daemon，运行 `ABC_REAL_E2E=1 node --test tests/e2e_shadow_mail.test.mjs`。
+- **改定位、等待或批量操作**：先运行 Rust 和本地 JS 回归，再按第三步构建并重启 daemon，运行第 4.1 节的邮箱和回执两组测试。
 - **发版前或大改动验收**：按第 2 节完整跑完第一步至第六步，必要时同步更新 [docs/performance.md](performance.md) 和 [skills/agent-browser-cli/SKILL.md](../skills/agent-browser-cli/SKILL.md)。

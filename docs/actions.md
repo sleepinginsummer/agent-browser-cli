@@ -17,9 +17,16 @@ printf '%s' '[{"action":"text","target":"#out"}]' | agent-browser-cli batch
 - 服务端会在执行第一步之前反序列化并校验整个数组。任一步参数非法时一步都不会执行；运行中某一步失败则立即停止，已完成的步骤不会回滚。
 - `--timeout` 是整个 batch 共享的超时，默认 `30` 秒，必须满足 `0 < timeout <= 2147483`（受浏览器定时器上限约束）。超时可能发生在某一步执行期间，此时页面可能已经产生部分修改。
 - `--tab`、`--browser`、`--profile` 选择目标页；在任务范围内还可用完整 `session_key` 或唯一短编号。`--task` 是全局参数。
-- `--compact` 仅在成功时只打印 `result.last`（最后一步的结果），失败时仍打印完整响应。
-- `--request-id ID` 在 daemon 内保留 10 分钟回执，用于安全重试。ID 不能为空且最多 128 字节，任务名遵循任务命名限制（最多 80 字节）。同一 `request_id`、相同参数会返回原结果并带 `replayed: true`；参数不同会报错且不执行。回执最多保留 128 条；单条结果超过 256 KiB 时只保存状态，不保存完整结果。
+- `--compact` 在成功时只打印 `result.last`。失败或回执被截断时打印完整的可用响应，避免误把缺失数据当作最后一步返回了 null。
+- `--request-id ID` 在 daemon 内保留 10 分钟回执。ID 不能为空且最多 128 字节，任务名最多 80 字节。同一任务、相同 ID 和参数会复用原结果并带 `replayed: true`。参数不同会报错且不执行。省略 `step_summary` 等同于 false，重试时不能切换摘要选项。
+- 最多保留 128 条回执。超过 256 KiB 时首次仍返回完整结果，缓存标记 `result_truncated: true`，保留原成功或失败状态、完成步数和重试提示，舍弃大结果和错误详情。摘要放得下才保留。
 - 成功响应形如 `{"ok":true,"result":{"session_key":"...","completed":2,"last":{...}}}`；失败响应包含 `ok:false`、`completed`（已完成的步骤数）、从 1 起算的 `failed_step` 和 `error`。
+- CLI 在提交前发现 JSON 或步骤参数非法时，将 `completed: 0` 和修正提示以 JSON 写入标准错误，退出码为 1。提交请求出现通信错误也以相同方式报错，状态为 `unknown`，有 ID 时先查回执，否则先核对页面。
+- 用 `result ID` 查询同一任务的回执。运行时返回 `completed`、`current_step`（从 1 开始，尚未进入步骤时为 null）、`total_steps` 和 `next_action: "poll_result"`。回执从结束起计时，daemon 重启或过期后查不到记录，重复提交可能再次执行。
+- `batch --request-id ID --step-summary` 在最终回执的 `step_summary` 中列出每一步的 `step`、`action`、`status`（`completed`、`failed`、`not_executed` 或 `unknown`）。摘要不包含参数、页面内容或返回值。成功时用 `--compact` 可稍后通过 `result ID` 查摘要。
+- `step_execution` 描述失败步骤。点击监听注册失败或定位明确拒绝操作时为 `not_executed`。已确认点击或按键成功但等待校验失败时为 `executed`，包括整批超时。派发结果不明时为 `unknown`。步骤失败不代表业务操作失败。
+- `check_listener` 表示检查监听条件和扩展支持。遇到 `LOCATOR_AMBIGUOUS` 或 `LOCATOR_NOT_FOUND`，查看 `matched`。首步匹配失败时按 `refine_locator` 缩小范围或重新定位。已有步骤完成时先核实业务，不能直接重跑整批。
+- `retryable` 表示整批重新执行是否安全。按 `next_action` 修正参数（`fix_request`）、检查目标页（`check_target`）、调整超时（`check_timeout`）或等待容量释放（`retry_later`）。已保存的失败仍会复用原回执，确认安全后重新执行需换新 ID。任务异常退出或回执缺失时返回 `unknown`。遇到 `verify_state` 先核实业务结果，禁止自动重试。
 
 ### 步骤参数
 

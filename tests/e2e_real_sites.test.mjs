@@ -116,31 +116,44 @@ test('Real E2E: 飞书测试文档读取与可选写入', { skip: skipReason || 
     assert.ok(content.includes('测试文档'), '没有确认测试文档，请检查登录状态和文档地址');
 
     if (process.env.ABC_FEISHU_WRITE === '1') {
-      const snap = execFileSync(binary, ['snapshot', '--viewport', '--compact', '--tab', tabKey, '--limit', '40'], {
-        encoding: 'utf8',
-      });
-      const editMatch = snap.match(/(@e\d+)\s+button\s+"编辑"/);
-      if (editMatch) {
-        cliJson(['click', editMatch[1], '--tab', tabKey, '--compact']);
+      // 已在编辑模式时，“编辑”按钮会打开模式菜单，不能据此判断是否可编辑。
+      const editor = '[data-block-type="text"] .zone-container.text-editor[contenteditable=true]';
+      const editable = `!!document.querySelector('${editor}')`;
+      if (cliJson(['exec', '--fast', '--compact', '--tab', tabKey, `return ${editable}`]) !== true) {
+        const snap = execFileSync(binary, ['snapshot', '--viewport', '--compact', '--tab', tabKey, '--limit', '40'], {
+          encoding: 'utf8',
+        });
+        const editMatch = snap.match(/(@e\d+)\s+button\s+"编辑"/);
+        if (editMatch) cliJson(['click', editMatch[1], '--tab', tabKey, '--compact']);
       }
-      await ready(tabKey, '!!document.querySelector(".zone-container.text-editor[contenteditable=true]")');
+      await ready(tabKey, `document.title.includes('测试文档') &&
+        [...document.querySelectorAll('${editor}')].at(-1)?.querySelector('[data-leaf=true]:not([data-enter])')?.lastChild?.nodeType === Node.TEXT_NODE`);
       const marker = `e2e-write-${Date.now()}`;
       const writeRes = runCli([
         'exec', '--fast', '--raw', '--tab', tabKey,
-        `const editors = [...document.querySelectorAll(".zone-container.text-editor[contenteditable=true]")];
-         const last = editors[editors.length - 1];
-         if (!last) return "NO_EDITOR";
-         last.click(); last.focus();
-         const range = document.createRange();
-         range.selectNodeContents(last);
-         range.collapse(false);
-         const sel = window.getSelection();
-         sel.removeAllRanges();
-         sel.addRange(range);
-         return document.execCommand("insertText", false, " ${marker}") ? "OK" : "FAILED";`,
+        `const last = [...document.querySelectorAll('${editor}')].at(-1);
+         if (!last || !document.title.includes('测试文档')) return "NO_EDITOR";
+         // 光标必须在最后一段的正文叶节点内，不能插到行尾占位符或编辑器根节点之后。
+         const leaf = [...last.querySelectorAll('[data-leaf=true]:not([data-enter])')].at(-1);
+         const text = leaf?.lastChild;
+         if (text?.nodeType !== Node.TEXT_NODE) return "NO_TEXT";
+         last.focus();
+         window.getSelection().collapse(text, text.length);
+         if (!last.contains(window.getSelection().anchorNode)) return "NO_SELECTION";
+         return "OK";`,
       ]);
       assert.equal(writeRes.status, 0, '飞书写入执行失败');
-      assert.equal(writeRes.stdout.trim() === 'OK', true, '未能插入测试标记');
+      assert.equal(writeRes.stdout.trim(), 'OK', '未能定位文末光标');
+      // 等待编辑器收到 selectionchange，再交给它自己的粘贴处理器，避免只改到临时 DOM。
+      const pasted = cliJson(['exec', '--fast', '--compact', '--tab', tabKey,
+        `const last = [...document.querySelectorAll('${editor}')].at(-1);
+         const sel = window.getSelection();
+         if (!sel.isCollapsed || !last?.contains(sel.anchorNode)) return false;
+         const data = new DataTransfer();
+         data.setData('text/plain', ' ${marker}');
+         last.dispatchEvent(new ClipboardEvent('paste', {clipboardData:data, bubbles:true, cancelable:true}));
+         return true;`]);
+      assert.equal(pasted, true, '未能派发粘贴事件');
       // 等编辑器呈现修改，再验证确实切换到新文档，避免误读刷新前的内容。
       const hasMarker = `[...document.querySelectorAll(".zone-container.text-editor")].some(e => e.innerText.includes("${marker}"))`;
       await ready(tabKey, hasMarker);

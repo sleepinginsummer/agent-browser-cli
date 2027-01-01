@@ -218,12 +218,14 @@
     }
     return {success:true, tag, mode:editable ? 'contenteditable' : 'value', value_length:o.value.length};
   }
-  async function run() {
+  async function run(reportMiss = false) {
     const deadline = performance.now() + o.waitMs;
     let previous, last, reason = 'not found';
     let fastRecheck = true;
     for (;;) {
       const nodes = find();
+      // Rust 调用方需要区分定位失败与动作派发后的异常，普通调用仍抛出原错误。
+      if (reportMiss && (nodes.length > 1 || (!nodes.length && !o.ensure))) return {locatorMiss:nodes.length};
       if (nodes.length > 1) throw Error(`strict locator matched ${nodes.length} elements, expected 1`);
       const el = nodes[0];
       if (!o.ensure) {
@@ -248,6 +250,7 @@
       previous = el;
       last = rect;
       const remaining = deadline - performance.now();
+      if (reportMiss && remaining <= 0 && !el) return {locatorMiss:0};
       if (remaining <= 0) throw Error(`ensure timeout: ${reason}`);
       // 后台页定时器会被节流。首次可操作时让出一个任务再定位，仍不稳定则按原间隔重试。
       if (rect && el.ownerDocument.hidden && fastRecheck) {

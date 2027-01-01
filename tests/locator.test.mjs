@@ -63,6 +63,10 @@ test('strict locators, nested frames, shadow roots, CDP refs and actionability',
     confirmButton.onclick = () => clicks++;
   })()`);
   await assert.rejects(action({text:'保存'}), /matched 2/);
+  // daemon 用结构化结果区分未派发的定位失败和已经触发的点击异常。
+  const checked = css => evaluate(`${locator}(${JSON.stringify({action:'click',css})}).run(true)`);
+  assert.deepEqual(await checked('#not-present'), {locatorMiss:0});
+  assert.equal((await checked('button')).locatorMiss > 1, true);
   await assert.rejects(action({css:'button',root:'button'}), /root matched/);
   assert.equal(await evaluate('clicks'),0);
   await action({root:'section',role:'button',name:'保存'});
@@ -101,7 +105,8 @@ test('strict locators, nested frames, shadow roots, CDP refs and actionability',
   await action({css:'#a'});
   assert.equal(await evaluate('clicks'),3);
   await evaluate(`q.readOnly=false; q.setAttribute('aria-disabled','true'); setTimeout(()=>q.removeAttribute('aria-disabled'),60)`);
-  await action({action:'fill',root:'iframe:first-of-type',role:'textbox',value:'ready'});
+  // 并行启动多个 Chrome 时定时器可能延迟。此处验证恢复后能填写，不测响应速度。
+  await action({action:'fill',root:'iframe:first-of-type',role:'textbox',value:'ready',waitMs:1500});
   assert.equal(await evaluate('q.value'), 'ready');
   await evaluate(`document.body.appendChild(document.createElement('div')).attachShadow({mode:'closed'}).innerHTML='<button>closed</button>'`);
   await assert.rejects(action({role:'button',name:'closed',ensure:false}), /matched 0/);

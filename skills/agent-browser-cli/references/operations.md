@@ -27,6 +27,9 @@ agent-browser-cli result "$rid"
 - 单独等待用 `wait --selector '#result' --text '完成'`、`wait --url '/done'` 或 `wait --js 'window.ready === true'`。`wait --change '#orders'` 等下一次 DOM 变化，目标须已存在。`wait --response` 只接收注册之后的新响应。
 检查 `ok`、校验通过的步数 `completed` 和从 1 开始的 `failed_step`。校验失败时点击可能已经发生。断线后查 `result "$rid"`，任务内带相同的 `--task`。running 继续查询，failed 或 unknown 先核实业务。回执保留 10 分钟，daemon 重启后丢失。`replayed:true`、`reexecuted:false` 表示复用结果，没有再提交。
 
+执行中看 `completed`、`current_step` 和 `total_steps`。提交时加 `batch --request-id "$rid" --step-summary` 可在最终回执中查看各步动作与状态。即使本次 `--compact` 成功只显示最后一步，仍可用 `result "$rid"` 查摘要。失败时 `step_execution` 只描述当前步，`retryable` 针对整批。看到 `verify_state` 先核对业务，看到 `poll_result` 继续查回执。
+超过 256 KiB 的回执保留状态、完成步数和重试提示，标记 `result_truncated:true`，摘要放得下才保留。重试时保持 `--step-summary` 选项一致。
+
 ### 多页和重复流程
 
 只操作指定两页时用 `scan --tab 12,13 --parallel 2 --text-only --max-chars 150`，再用 `search-tabs "订单 1010" --tab 12,13` 搜索未截断的正文。`--text-only` 仍保留控件标记。不要因截断片段没有命中就认定整页不存在。

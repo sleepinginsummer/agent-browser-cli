@@ -426,6 +426,7 @@ impl BatchStep {
         state: &AppState,
         key: &str,
         timeout: Duration,
+        execution: &mut StepExecution,
     ) -> Result<Value> {
         match self {
             Self::Wait(condition) => condition.run(state, key, timeout).await,
@@ -474,6 +475,7 @@ impl BatchStep {
                         .unwrap_or(default_wait_timeout())
                         .min(timeout.as_secs_f64()),
                     timeout,
+                    execution,
                     locator::act(
                         state,
                         key,
@@ -549,6 +551,7 @@ impl BatchStep {
                         return Err(err);
                     }
                 };
+                *execution = StepExecution::Executed;
                 if let (Some(selector), Some(id)) = (wait_change.as_deref(), change_id.as_ref()) {
                     let wait = duration(
                         wait_timeout

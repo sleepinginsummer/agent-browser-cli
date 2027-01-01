@@ -40,6 +40,7 @@ open、exec、snapshot 的 `--timeout` 按秒计算。长脚本可用 `exec --st
 ## 按需要读取
 
 - 已知 CSS 或明确的角色、名称时直接操作。同名按钮用 `find --role button --name 详情 --context '订单 211' --strict --compact`，有歧义再用 `--root` 限定容器。
+- `LOCATOR_AMBIGUOUS` 或严格定位命中多个元素时，不要原样重试。已有唯一业务属性可用 `click '.mail-item[data-id="m-15"]' --deep`。只知道标题时用 `find --deep '商务合作' --strict --compact`，核对唯一结果后再用其最新 `@eN`。跨 Shadow DOM 优先用目标自身属性。
 - 读取正文用 `scan --tab "$key" --text-only --max-chars 2000`。检查 truncated，截断时不能断言整页没有目标。
 - 看首屏用 `snapshot --viewport --compact`，看屏外控件用 `--controls`。重复读取相同范围加 `--diff`。unchanged 只代表该范围无控件差异。
 - 完整无障碍树用 `snapshot --compact`，按 next_offset 翻页。实时重采用 `--fresh`。翻页、切换范围或重新 find 后只用最新引用。虚拟列表行变化时重新定位。
@@ -67,7 +68,8 @@ agent-browser-cli result "$rid"
 
 只读提取示例 `batch '[{"action":"extract","target":"article","deep":true,"fields":{"name":".title","price":".price"},"filter":{"field":"name","contains_any":["赞助","合作"],"exclude":"退订","ignore_case":true},"limit":3}]' --compact`。`extract.filter` 支持字段：`contains`、`contains_any`、`exclude`、`ignore_case`、`field`（仅配合 `fields`，省略时跨所有字段匹配），均先过滤再按 `limit` 截断。Shadow DOM 中点击自定义组件时，优先 `find --deep` 或直接定位内层可点击元素，不要只点外层宿主标签。
 
-检查 ok、completed 和 failed_step。点击已派发后，校验失败、超时或断连都可能已产生业务效果。先查回执和页面状态，禁止盲目重试。
+检查 `completed`、`failed_step` 和 `step_execution`。`retryable` 针对整批操作。遇到 `next_action:poll_result` 继续查 `result ID`，遇到 `verify_state` 先核实页面和业务结果，禁止盲目重试。需要逐步摘要时，提交时加 `--request-id ID --step-summary`。
+遇到 `check_listener` 核对监听条件和扩展版本，`refine_locator` 需重新定位。回执有 `result_truncated:true` 时只根据保留的进度判断，缺失的数据另做只读查询，不要为取回结果重放提交。
 
 ## 按需查阅
 

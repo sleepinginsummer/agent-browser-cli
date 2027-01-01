@@ -381,7 +381,22 @@ pub(super) enum Action {
     Text,
 }
 
-/// Batch calls this once per step, with the remaining deadline. No retries after dispatch.
+/// 仅在定位阶段明确拒绝操作时构造；不能根据页面返回的错误文案推断是否派发。
+#[derive(Debug)]
+pub(super) struct Miss(pub(super) u64);
+
+impl std::fmt::Display for Miss {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "strict locator matched {} elements, expected 1", self.0)
+    }
+}
+
+pub(super) fn action_result(value: Value) -> Result<Value> {
+    if let Some(count) = value["locatorMiss"].as_u64() {
+        return Err(anyhow::Error::msg(Miss(count)));
+    }
+    Ok(value)
+}
 pub(super) async fn act(
     state: &AppState,
     key: &str,
@@ -495,18 +510,22 @@ pub(super) async fn act(
         let run = evaluate_with_gesture(
             state,
             key,
-            &format!("({SCRIPT})({params}).run()"),
+            &format!("({SCRIPT})({params}).run(true)"),
             timeout,
             options.new_tab,
         )
-        .await;
+        .await
+        .and_then(action_result);
         return match named_name.as_deref() {
-            Some(name) => run.map_err(|err| anyhow!("命名定位器 {name:?}: {err}")),
+            Some(name) => run.map_err(|err| {
+                let message = format!("命名定位器 {name:?}: {err}");
+                err.context(message)
+            }),
             None => run,
         };
     };
     let group = Uuid::new_v4().to_string();
-    let declaration = format!("function(){{return ({SCRIPT})({params},this).run()}}");
+    let declaration = format!("function(){{return ({SCRIPT})({params},this).run(true)}}");
     let result = batch_cdp_call(state, key, vec![
         json!({"cmd":"cdp","method":"DOM.resolveNode","params":{"backendNodeId":id,"objectGroup":group}}),
         json!({"cmd":"cdp","method":"Runtime.callFunctionOn","params":{"objectId":"$0.object.objectId","functionDeclaration":declaration,"awaitPromise":true,"returnByValue":true,"userGesture":options.new_tab}}),
@@ -517,6 +536,7 @@ pub(super) async fn act(
     data.pointer("/result/value")
         .cloned()
         .ok_or_else(|| anyhow!("missing locator result"))
+        .and_then(action_result)
 }
 
 #[cfg(test)]

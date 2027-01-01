@@ -619,17 +619,20 @@ async fn take_change(state: &AppState, key: &str, id: &Value, wait: Duration) ->
     matched(evaluate_value(state, key, &script, wait + Duration::from_secs(1)).await?)?;
     Ok(())
 }
-// The trigger future is deliberately not polled until registration succeeds.
+// 监听注册成功后才能轮询 trigger。点击确认后立即更新状态，供外层截止时间到达时读取。
 pub(super) async fn checked_click(
     state: &AppState,
     key: &str,
     checks: ClickChecks,
     wait_timeout: f64,
     timeout: Duration,
+    execution: &mut StepExecution,
     trigger: impl Future<Output = Result<Value>>,
 ) -> Result<Value> {
+    *execution = StepExecution::Arming;
     checks.validate()?;
     if !checks.has_checks() {
+        *execution = StepExecution::Unknown;
         return trigger.await;
     }
     let wait = duration(wait_timeout)?;
@@ -696,6 +699,7 @@ pub(super) async fn checked_click(
         .await;
         return Err(err);
     }
+    *execution = StepExecution::Unknown;
     let dispatch = async {
         let result = trigger.await?;
         if !result.is_object() || result["success"] == false {
@@ -704,7 +708,10 @@ pub(super) async fn checked_click(
         Ok(result)
     };
     let mut operation = match dispatch.await {
-        Ok(value) => value,
+        Ok(value) => {
+            *execution = StepExecution::Executed;
+            value
+        }
         Err(err) => {
             cancel_change(state, key, change_id.as_ref()).await;
             cleanup_click_waits(
@@ -811,7 +818,7 @@ pub(super) async fn checked_click(
 }
 
 #[derive(Debug)]
-pub(super) struct ClickVerificationError(String);
+pub(super) struct ClickVerificationError(pub(super) String);
 impl std::fmt::Display for ClickVerificationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)

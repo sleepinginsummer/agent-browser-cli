@@ -137,6 +137,7 @@ pub(super) fn workflow(action: WorkflowAction, scoped: bool) -> Result<Option<Ba
             bind(&mut steps, Some(&values))?;
             Ok(Some(BatchArgs {
                 request_id,
+                step_summary: false,
                 steps: Some(serde_json::to_string(&steps)?),
                 tab,
                 browser,

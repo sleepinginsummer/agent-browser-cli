@@ -2401,6 +2401,16 @@ async fn snapshot(State(state): State<AppState>, Json(req): Json<SnapshotRequest
 // 只有点击已返回成功、后续校验失败时才声明已执行。未知状态不推断可重试。
 fn action_failure(err: anyhow::Error) -> Value {
     let mut result = json!({"ok":false,"error":err.to_string()});
+    if let Some(miss) = err.downcast_ref::<locator::Miss>() {
+        result["matched"] = json!(miss.0);
+        result["error_code"] = json!(if miss.0 == 0 {
+            "LOCATOR_NOT_FOUND"
+        } else {
+            "LOCATOR_AMBIGUOUS"
+        });
+        result["step_execution"] = json!("not_executed");
+        result["next_action"] = json!("refine_locator");
+    }
     if err.is::<actions::ClickVerificationError>() {
         result["error_code"] = json!("CLICK_VERIFICATION_FAILED");
         result["executed"] = json!(true);
@@ -3376,6 +3386,24 @@ async fn batch_actions(
     Json(req): Json<BatchRequest>,
 ) -> Json<Value> {
     touch(&state).await;
+    Json(run_batch(state, req, None).await)
+}
+
+// 状态存放在步骤 Future 外，整批超时取消等待时仍可区分派发前后。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StepExecution {
+    NotExecuted,
+    Arming,
+    Unknown,
+    Executed,
+}
+async fn run_batch(
+    state: AppState,
+    req: BatchRequest,
+    progress: Option<tokio::sync::watch::Sender<receipts::Progress>>,
+) -> Value {
+    let mut execution = StepExecution::NotExecuted;
+    let mut next_action = "fix_request";
     let mut completed = 0;
     let mut failed_step = 1;
     let result: Result<Value> = async {
@@ -3390,6 +3418,7 @@ async fn batch_actions(
         }
         let timeout = actions::duration(req.timeout)?;
         // 只选一次会话，用户切换标签时不改变后续步骤的目标。
+        next_action = "check_target";
         let key = select_tab(
             &state,
             SessionSelector::new(req.switch_tab_id, req.browser, req.profile),
@@ -3398,28 +3427,83 @@ async fn batch_actions(
         let deadline = tokio::time::Instant::now() + timeout;
         let mut last = Value::Null;
         for step in req.steps {
+            execution = StepExecution::NotExecuted;
+            next_action = "check_timeout";
             failed_step = completed + 1;
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
                 return Err(anyhow!("batch 超时，当前步骤未执行"));
             }
-            last = tokio::time::timeout_at(deadline, step.run(&state, &key, remaining))
-                .await
-                .map_err(|_| anyhow!("batch 超时，当前步骤可能已执行，请先检查页面"))??;
+            if let Some(tx) = &progress {
+                tx.send_replace(receipts::Progress {
+                    completed,
+                    current_step: Some(failed_step),
+                });
+            }
+            execution = StepExecution::Unknown;
+            last = match tokio::time::timeout_at(
+                deadline,
+                step.run(&state, &key, remaining, &mut execution),
+            )
+            .await
+            {
+                Ok(result) => result?,
+                Err(_) => {
+                    let message = match execution {
+                        StepExecution::Arming => "batch 超时，点击监听注册未完成，未派发点击",
+                        StepExecution::Executed if matches!(step, BatchStep::Click { .. }) => {
+                            return Err(anyhow::Error::msg(actions::ClickVerificationError(
+                                "batch 超时，点击已执行，结果校验未完成".into(),
+                            )));
+                        }
+                        StepExecution::Executed => "batch 超时，动作已执行，结果校验未完成",
+                        _ => "batch 超时，当前步骤可能已执行，请先检查页面",
+                    };
+                    return Err(anyhow!(message));
+                }
+            };
             completed += 1;
+            if let Some(tx) = &progress {
+                tx.send_replace(receipts::Progress {
+                    completed,
+                    current_step: None,
+                });
+            }
         }
         Ok(json!({"session_key":key,"completed":completed,"last":last}))
     }
     .await;
-    Json(match result {
+    match result {
         Ok(value) => json!({"ok":true,"result":value}),
         Err(err) => {
+            if err.is::<locator::Miss>() {
+                execution = StepExecution::NotExecuted;
+                next_action = "refine_locator";
+            } else if execution == StepExecution::Arming {
+                next_action = "check_listener";
+            }
             let mut failure = action_failure(err);
             failure["completed"] = json!(completed);
             failure["failed_step"] = json!(failed_step);
+            // 当前动作未派发也不代表前面已完成的步骤可以安全重跑。
+            failure["step_execution"] = json!(match execution {
+                StepExecution::NotExecuted | StepExecution::Arming => "not_executed",
+                StepExecution::Executed => {
+                    failure["executed"] = json!(true);
+                    "executed"
+                }
+                StepExecution::Unknown => "unknown",
+            });
+            let safe = completed == 0
+                && matches!(
+                    execution,
+                    StepExecution::NotExecuted | StepExecution::Arming
+                );
+            failure["retryable"] = json!(safe);
+            failure["next_action"] = json!(if safe { next_action } else { "verify_state" });
             failure
         }
-    })
+    }
 }
 async fn run_target_operation(
     state: &AppState,
@@ -3455,6 +3539,7 @@ async fn run_target_operation(
                 checks,
                 options.wait_timeout,
                 timeout,
+                &mut StepExecution::NotExecuted,
                 locator::act(
                     state,
                     &tab_id,
@@ -3907,16 +3992,12 @@ async fn call_function_resolved(
         .or_else(|| object_id.strip_prefix("__selector:").map(|s| (s, false)))
     {
         let expression = selector_expression(selector, deep)?;
-        batch_cdp_call(
-            state,
-            tab_id,
-            vec![
-                json!({ "cmd": "cdp", "method": "Runtime.evaluate", "params": { "expression": expression, "returnByValue": false } }),
-                json!({ "cmd": "cdp", "method": "Runtime.callFunctionOn", "params": { "objectId": "$0.result.objectId", "functionDeclaration": function_declaration, "returnByValue": true } }),
-            ],
-            timeout,
-        )
-        .await?
+        // 找不到节点时扩展无法解析后续命令的 objectId，也不会返回部分结果。
+        // 在同一次求值中判断目标是否存在，保留普通 CSS 取首个匹配项的语义。
+        let script = format!(
+            "(() => {{ const el = {expression}; return el == null ? {{locatorMiss:0}} : ({function_declaration}).call(el); }})()"
+        );
+        return locator::action_result(evaluate_value(state, tab_id, &script, timeout).await?);
     } else {
         return call_function_value(state, tab_id, object_id, function_declaration, timeout).await;
     };
@@ -5059,7 +5140,7 @@ mod tests {
         ]))
         .is_err());
     }
-    fn test_state() -> AppState {
+    pub(super) fn test_state() -> AppState {
         let (shutdown, _shutdown_rx) = mpsc::unbounded_channel();
         AppState {
             driver: Arc::new(Mutex::new(DriverState::default())),
